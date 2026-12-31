@@ -92,6 +92,41 @@ impl World {
         Ok(done.into())
     }
 
+    /// `ServerRoles.TryHideTag`: hides whatever badge somebody shows. False if there is none.
+    pub(crate) fn try_hide_tag(&mut self, srv: &mut Server, id: u32) -> Result<bool, String> {
+        let Some(roles) = self.get::<ServerRoles>(id, 0) else { return Ok(false) };
+        let text = roles.text.0.clone().filter(|t| !t.is_empty());
+        let global = roles.badge.0.as_ref().is_some_and(|b| !b.is_empty());
+        let Some(session) = self.sessions.get(&id) else { return Ok(false) };
+        let hidden = match (text, session.global_text.clone().filter(|_| global)) {
+            (Some(text), _) => Some((global || text.starts_with('[') && text.ends_with(']'), text)),
+            (None, Some(text)) => Some((true, text)),
+            (None, None) if session.bypass_bans => None,
+            _ => return Ok(false),
+        };
+        self.show_badge(srv, id, false, "", |world, srv| {
+            let roles = world.edit::<ServerRoles>(id, 0, 7);
+            (roles.text, roles.color, roles.badge) = (crate::state::Text(None), crate::state::Text(None), crate::state::Text(None));
+            if let Some(session) = world.sessions.get_mut(&id) {
+                session.hidden = None;
+            }
+            if let Some((global, text)) = hidden {
+                world.hide_tag(srv, id, global, text, false);
+            }
+        })
+        .map(|_| true)
+    }
+    /// `ServerRoles.RefreshLocalTag` and `RefreshGlobalTag`: shows the badge of somebody's group, or the one from the central servers.
+    pub(crate) fn show_tag(&mut self, srv: &mut Server, id: u32, global: bool) -> Result<String, String> {
+        if !global {
+            return self.show_badge(srv, id, true, "Local tag refreshed.", |w, srv| w.refresh_local(srv, id, false));
+        }
+        if self.sessions.get(&id).is_none_or(|s| s.badge.is_none()) {
+            return Err("You don't have a global tag.".into());
+        }
+        self.show_badge(srv, id, true, "Global tag refreshed.", |w, srv| w.set_badge(srv, id, true))
+    }
+
     /// HelpCommand, with the commands of plugins.
     pub(super) fn help_command(&self, args: &[&str], commands: &[permissions::Node], client: bool) -> Result<String, String> {
         if let Some(text) = args.first().and_then(|name| self.plugin_help(name, client)) {
@@ -161,18 +196,14 @@ impl World {
             }
             "globaltag" | "gtag" | "gtg" | "gt" => {
                 if let Some(id) = n {
-                    if self.sessions[&id].badge.is_none() {
-                        Err("You don't have a global tag.".into())
-                    } else {
-                        self.show_badge(srv, id, true, "Global tag refreshed.", |w, srv| w.set_badge(srv, id, true))
-                    }
+                    self.show_tag(srv, id, true)
                 } else {
                     Err(in_game.into())
                 }
             }
             "showtag" | "tag" | "stag" | "st" | "sh" => {
                 if let Some(id) = n {
-                    self.show_badge(srv, id, true, "Local tag refreshed.", |w, srv| w.refresh_local(srv, id, false))
+                    self.show_tag(srv, id, false)
                 } else {
                     Err(in_game.into())
                 }
@@ -181,18 +212,8 @@ impl World {
                 if let Some(id) = n {
                     if self.sessions[&id].hidden.is_some() {
                         Err("Your badge is already hidden.".into())
-                    } else if self
-                        .get::<ServerRoles>(id, 0)
-                        .is_some_and(|r| r.badge.0.as_ref().is_some_and(|b| !b.is_empty()))
-                    {
-                        self.show_badge(srv, id, false, "Tag hidden.", |w, srv| w.set_badge(srv, id, false))
-                    } else if self
-                        .get::<ServerRoles>(id, 0)
-                        .is_some_and(|r| r.text.0.is_some())
-                    {
-                        self.show_badge(srv, id, false, "Tag hidden.", |w, srv| w.refresh_local(srv, id, true))
                     } else {
-                        Err("Your don't have any badge.".into())
+                        self.try_hide_tag(srv, id).and_then(|done| if done { Ok("Tag hidden.".into()) } else { Err("Your don't have any badge.".into()) })
                     }
                 } else {
                     Err(in_game.into())

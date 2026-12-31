@@ -647,7 +647,7 @@ impl World {
             return;
         };
         let mut w = NetworkWriter::with_capacity(10);
-        w.write_u16(message_id(INDICATOR));
+        w.write_u16(const { message_id(INDICATOR) });
         w.write_u8(damage.round_ties_even().clamp(1., 255.) as u8);
         point.write_position(&mut w);
         for (&observer, session) in &self.sessions {

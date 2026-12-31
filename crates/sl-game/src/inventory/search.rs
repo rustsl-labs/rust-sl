@@ -18,6 +18,8 @@ const COORDINATOR: usize = 20;
 const RAY_THRESHOLD: f32 = 1.2;
 /// SearchCoordinator._serverDelayThreshold.
 const DELAY_THRESHOLD: f64 = 1.399999976158142;
+/// The ping in milliseconds that a search makes up for at most.
+const MOST_PING: i32 = 250;
 /// ItemPickupBase.MinimalPickupTime and WeightToTime.
 const MINIMAL_TIME: f32 = 0.245;
 const WEIGHT_TO_TIME: f32 = 0.175;
@@ -186,7 +188,10 @@ impl World {
         if self.disruptor_locked(net) {
             return false;
         }
-        // PickupSearchCompletor.ValidateDistance.
+        self.search_near(srv, id, net, max)
+    }
+    /// PickupSearchCompletor.ValidateDistance.
+    fn search_near(&self, srv: &Server, id: u32, net: u32, max: f32) -> bool {
         let distance = match (srv.identity(net), srv.identity(id)) {
             (Some(p), Some(h)) => {
                 let d: [f32; 3] = std::array::from_fn(|i| p.position[i] - h.position[i]);
@@ -194,7 +199,7 @@ impl World {
             }
             _ => f32::INFINITY,
         };
-        distance <= max
+        distance <= max && self.current_role(id).is_some_and(|r| r.role.is_alive())
     }
 
     /// PickupSearchCompletor.ValidateAny.
@@ -280,7 +285,30 @@ impl World {
     /// SearchCoordinator.ReceiveRequestUnsafe.
     pub(crate) fn receive_search(&mut self, srv: &mut Server, id: u32, request: Request) {
         let net = request.body.target;
+        let now = self.uptime;
+        let config = &self.auth.config;
+        let (allowed, window) = (config.ratelimit_player_interact_threshold, config.ratelimit_player_interact_window);
+        let pipe = self.inventory.searches.pipes.entry(id).or_default();
+        // This comes before anything happens to the pickup.
+        if !pipe.limit.can_execute(now, allowed, window) {
+            if config.ratelimit_kick {
+                if let Some(s) = self.sessions.get(&id) {
+                    srv.kick(s.conn, "Reason: Exceeding rate limit.");
+                }
+            }
+            return;
+        }
         let toy = self.searchable_toy(net);
+        // Neither the pickup nor the plugins notice somebody who is too far away.
+        let max = self.max_search_distance(id);
+        if (toy.is_some() || self.pickup(net).is_some()) && !self.search_near(srv, id, net, max) {
+            // The game refuses this one by its number, and forgets the one before.
+            if self.inventory.searches.pipes.get(&id).is_some_and(|p| p.status != Status::Idle) {
+                self.invalidate_search(srv, id);
+            }
+            self.search_message(srv, id, INVALIDATION, |w| w.write_u8(request.id));
+            return;
+        }
         let completor = match (toy, self.pickup(net).map(|p| p.info)) {
             // InvisibleInteractableToy.ServerValidateRequest.
             (Some((duration, locked)), _) => {
@@ -318,24 +346,12 @@ impl World {
                 completor(info.kind)
             }
         };
-        let now = self.uptime;
-        let config = &self.auth.config;
-        let (allowed, window) = (config.ratelimit_player_interact_threshold, config.ratelimit_player_interact_window);
         let pipe = self.inventory.searches.pipes.entry(id).or_default();
-        if !pipe.limit.can_execute(now, allowed, window) {
-            if config.ratelimit_kick {
-                if let Some(s) = self.sessions.get(&id) {
-                    srv.kick(s.conn, "Reason: Exceeding rate limit.");
-                }
-            }
-            return;
-        }
         pipe.request = request;
         pipe.status = Status::Requested;
         if completor == Completor::Toy {
             self.toy_event(srv, id, net, "OnSearching");
         }
-        let max = self.max_search_distance(id);
         if !self.search_valid(srv, id, completor, net, max) {
             self.inventory.searches.pipes.get_mut(&id).unwrap().completor = None;
             self.invalidate_search(srv, id);
@@ -349,7 +365,8 @@ impl World {
             .get(&id)
             .and_then(|s| srv.connection(s.conn))
             .and_then(|c| srv.net().peer_ping(c.peer))
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .min(MOST_PING);
         let threshold = f64::from(ping) * 0.001 * DELAY_THRESHOLD;
         let duration = f64::from(self.search_time(id, net));
         if elapsed < 0. || threshold < elapsed {
@@ -437,8 +454,12 @@ impl World {
             };
             let completor = completor(info.kind);
             // ArmorSearchCompletor.AllowPickupUponEscape.
-            if completor != Completor::Armor && self.search_valid(srv, id, completor, net, f32::MAX) {
-                self.run_completor(srv, id, completor, net);
+            let (player, pickup) = (Player(id), Pickup(net));
+            if completor != Completor::Armor
+                && self.search_valid(srv, id, completor, net, f32::MAX)
+                && allowed!(self, srv, PlayerSearchingPickup { player, pickup, kind: info.kind })
+            {
+                self.complete(srv, id, completor, net, false);
             } else if let Some(position) = srv.identity(id).map(|i| i.position) {
                 self.move_pickup(srv, net, position);
             }
@@ -510,21 +531,29 @@ impl World {
 
     /// ISearchCompletor.Complete.
     fn complete_search(&mut self, srv: &mut Server, id: u32, completor: Completor, net: u32) {
+        if !self.complete(srv, id, completor, net, true) {
+            self.invalidate_search(srv, id);
+        }
+    }
+    /// False if a plugin does not let `id` have it.
+    fn complete(&mut self, srv: &mut Server, id: u32, completor: Completor, net: u32, by_hand: bool) -> bool {
         let (player, pickup) = (Player(id), Pickup(net));
         let info = self.pickup(net).map(|p| p.info);
         if let Some(Info { kind, .. }) = info {
             if !allowed!(self, srv, PlayerPickingUp { player, pickup, kind }) {
-                self.invalidate_search(srv, id);
                 self.release_pickup(net);
-                return;
+                return false;
             }
         }
         self.run_completor(srv, id, completor, net);
-        self.search_animation(srv, id);
+        if by_hand {
+            self.search_animation(srv, id);
+        }
         if let Some(Info { kind, serial, .. }) = info {
             let got = self.inventory(id).is_some_and(|i| i.items.get(serial).is_some());
             tell!(self, srv, PlayerPickedUp { player, item: got.then_some(api::Item(serial.into())), kind });
         }
+        true
     }
     fn run_completor(&mut self, srv: &mut Server, id: u32, completor: Completor, net: u32) {
         if completor == Completor::Toy {
@@ -630,6 +659,43 @@ mod tests {
         assert!(l.world.pickup(net).is_none());
         let inv = l.world.inventory(b).unwrap();
         assert_eq!(inv.items.get(2).map(|i| i.kind), Some(ItemType::GunE11SR));
+    }
+
+    #[tokio::test]
+    async fn nobody_blocks_a_pickup_from_afar() {
+        use sl_plugin::events::PlayerSearchingPickup;
+        let mut l = Lobby::new(2, Default::default()).await;
+        let (a, b) = (l.players[0], l.players[1]);
+        l.set_role(a, RoleTypeId::NtfSergeant);
+        l.set_role(b, RoleTypeId::ClassD);
+        l.world.cmd_drop_item(&mut l.server, a, 2, false);
+        let (&net, _) = l.world.inventory.pickups.bodies.iter().next().unwrap();
+        let spy = crate::plugins::tests::Spy::new(&mut l);
+        let at = l.server.identity(net).unwrap().position;
+        let search = |l: &mut Lobby| {
+            let now = l.server.local_time();
+            l.world.receive_search(&mut l.server, b, Request { id: 3, body: Session { target: net, initial: now, finish: now + 5. } });
+            (l.world.pickup(net).unwrap().info.flags & Info::IN_USE != 0, spy.took::<PlayerSearchingPickup>().len())
+        };
+        l.server.identity_mut(b).unwrap().position = [at[0] + 9., at[1], at[2]];
+        l.drain();
+        assert_eq!(search(&mut l), (false, 0));
+        // He learns which of his requests that was.
+        let refusals = l.outgoing(b, INVALIDATION);
+        assert_eq!(refusals.iter().map(|m| &m[2..]).collect::<Vec<_>>(), [&[3][..]]);
+        l.server.identity_mut(b).unwrap().position = at;
+        assert_eq!(search(&mut l), (true, 1));
+        l.world.abort_search(&mut l.server, b, 3);
+        // More requests than anybody makes do nothing at all.
+        for _ in 0..5 * l.world.auth.config.ratelimit_player_interact_threshold {
+            search(&mut l);
+            l.world.abort_search(&mut l.server, b, 3);
+        }
+        assert_eq!(search(&mut l), (false, 0));
+        l.set_role(b, RoleTypeId::Spectator);
+        l.world.uptime += 100.;
+        l.server.identity_mut(b).unwrap().position = at;
+        assert_eq!(search(&mut l), (false, 0));
     }
 
     #[tokio::test]

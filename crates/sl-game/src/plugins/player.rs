@@ -41,8 +41,9 @@ fn owned(text: Option<&str>) -> Text {
 pub(crate) fn finite(value: f32) -> f32 {
     if value.is_finite() { value } else { 0. }
 }
+/// A place or a way. Nothing is that far off, and the squares of larger numbers are none.
 pub(crate) fn point(v: Vec3) -> [f32; 3] {
-    <[f32; 3]>::from(v).map(finite)
+    <[f32; 3]>::from(v).map(|v| finite(v).clamp(-1e6, 1e6))
 }
 
 impl Access<'_> {
@@ -95,9 +96,7 @@ impl Access<'_> {
 impl World {
     /// The name of the group a player has in the Remote Admin config.
     pub(crate) fn group_name(&self, id: u32) -> Option<String> {
-        let session = self.sessions.get(&id)?;
-        let user = session.user.as_deref().unwrap_or_default();
-        self.permissions.group_name(user, session.group_override.as_deref()).map(Into::into)
+        self.sessions.get(&id)?.group.as_ref().map(|(name, _)| name.clone())
     }
 }
 
@@ -252,10 +251,11 @@ impl PlayerHost for Access<'_> {
     }
     fn look(&mut self, p: Player) -> Look {
         let angles = self.world.dummy_angles(p.0);
-        angles.map(|(pitch, yaw)| Look::new(yaw.rem_euclid(360.), pitch)).unwrap_or_default()
+        // The game counts up as more than zero, and the plugin API as less.
+        angles.map(|(pitch, yaw)| Look::new(yaw.rem_euclid(360.), -pitch)).unwrap_or_default()
     }
     fn set_look(&mut self, p: Player, look: Look) {
-        self.world.override_fpc_rotation(self.srv, p.0, [finite(look.pitch), finite(look.yaw)]);
+        self.world.override_fpc_rotation(self.srv, p.0, [-finite(look.pitch), finite(look.yaw)]);
     }
     fn velocity(&mut self, p: Player) -> Vec3 {
         self.world.motor_velocity(p.0).into()
@@ -593,7 +593,7 @@ impl PlayerHost for Access<'_> {
 
     fn dummy_look(&mut self, p: Player, look: Look) {
         if self.world.is_dummy(p.0) {
-            self.world.set_dummy_look(p.0, finite(look.pitch), finite(look.yaw));
+            self.world.set_dummy_look(p.0, -finite(look.pitch), finite(look.yaw));
         }
     }
     fn dummy_walk(&mut self, p: Player, forward: f32, right: f32) {

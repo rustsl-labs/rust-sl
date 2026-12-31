@@ -4,7 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+literal = []
+
 [dependencies]
 physx-sys = "0.8.2"
 rapier3d = "0.22"
 rustc-hash = "2"
+tracing.workspace = true

@@ -8,6 +8,7 @@ use super::{template, ItemType, World};
 use crate::{
     death::ragdolls::Rigs,
     layout::geometry::Scratch,
+    touched::Touched,
     world::{Behaviour, Component},
 };
 use rapier3d::{
@@ -34,6 +35,8 @@ const MIN_DAMAGE_JOULES: f32 = 15.;
 const DAMAGE_PER_JOULE: f32 = 0.4;
 /// TimeManager "Fixed Timestep".
 const PHYSICS_STEP: f32 = 0.02;
+/// Meters per second. Nothing in the game comes near that.
+const TOP_SPEED: f32 = 1000.;
 /// PickupStandardPhysics.MinWeight.
 const MIN_WEIGHT: f32 = 0.001;
 /// BodyArmorPickup ReleaseVelocity, ReleaseDelay, DotProductThreshold,
@@ -124,7 +127,12 @@ impl Extra {
                 w.write_u16(n);
                 Ok(())
             }),
-            Extra::Jailbird(v) | Extra::Horn(v) | Extra::Candy(v) => {
+            Extra::Jailbird(v) => sync::write_sync_vars(w, initial, 2, dirty, |_, w| {
+                // JailbirdWearState is an int.
+                w.write_i32(v.into());
+                Ok(())
+            }),
+            Extra::Horn(v) | Extra::Candy(v) => {
                 sync::write_sync_vars(w, initial, 2, dirty, |_, w| {
                     w.write_u8(v);
                     Ok(())
@@ -245,6 +253,9 @@ pub(crate) struct Body {
     lifted: Vec<u16>,
 }
 impl Body {
+    fn lost(&self) -> bool {
+        !(self.position + self.velocity + self.angular + self.rotation.coords.xyz()).iter().all(|v| v.is_finite())
+    }
     fn new(position: Vector<f32>, rotation: UnitQuaternion<f32>) -> Self {
         Self {
             collider_id: 0,
@@ -312,7 +323,8 @@ impl Body {
         sl_physics::State {
             position: self.position,
             rotation: self.rotation,
-            velocity: self.velocity,
+            // PhysX looks at everything on the way of a step, and only plugins make things this fast.
+            velocity: self.velocity.cap_magnitude(TOP_SPEED),
             angular: self.angular,
             mass: self.mass,
             sleeping: self.sleeping,
@@ -337,14 +349,19 @@ impl Body {
     }
 }
 
+/// Whether there still is what a body in the simulation stands for.
+fn exists(id: u32, bodies: &HashMap<u32, Body>, rigs: &Rigs) -> bool {
+    match crate::death::ragdolls::owner(id) {
+        Some(net) => rigs.keeps(net),
+        None => bodies.contains_key(&id),
+    }
+}
+
 /// One FixedUpdate of the PhysX scene holding every pickup Rigidbody.
 /// and ragdoll part.
 fn step(scene: &crate::layout::geometry::Scene, bodies: &mut HashMap<u32, Body>, nets: &[u32], rigs: &mut Rigs) {
     let mut simulation = scene.simulation();
-    simulation.retain(|id| match crate::death::ragdolls::owner(id) {
-        Some(net) => rigs.keeps(net),
-        None => bodies.contains_key(&id),
-    });
+    simulation.retain(|id| exists(id, bodies, rigs));
     let disturbed = simulation.disturbed();
     let mut active = disturbed;
     for &net in nets {
@@ -402,14 +419,23 @@ fn is_armor(kind: ItemType) -> bool {
 
 #[derive(Default)]
 pub(crate) struct Pickups {
-    pub bodies: HashMap<u32, Body>,
+    pub bodies: Touched<HashMap<u32, Body>>,
     /// Items in chambers that nobody opened yet. The original instantiates them with the map and
     /// only spawns them at the first opening, when they already came to rest.
-    pub(super) waiting: HashMap<u32, Body>,
+    pub(super) waiting: Touched<HashMap<u32, Body>>,
     /// ScpItemPickupObjective.BlacklistedItems, reset with the round.
     pub blacklisted: crate::HashSet<u16>,
     pub(super) scratch: Scratch,
     remainder: f32,
+    /// How long radios on the ground have not been charged for.
+    pub(crate) radio_time: f32,
+    /// The versions of the items and the ragdolls when all of them had come to rest and nothing was left to do for them.
+    rest: Option<[u64; 3]>,
+}
+impl Pickups {
+    fn versions(&self, rigs: &Touched<Rigs>) -> [u64; 3] {
+        [self.bodies.version(), self.waiting.version(), rigs.version()]
+    }
 }
 
 /// WaypointBase.GetRelativeRotation.
@@ -635,8 +661,11 @@ impl World {
     /// small items inside it over itself, once each.
     fn lift_from_armor(&mut self, nets: &[u32]) {
         let bodies = &self.inventory.pickups.bodies;
-        let flat = |b: &Body| b.has_triggers() && (b.rotation * Vector::x()).y <= ARMOR_DOT;
-        let vests: Vec<u32> = nets.iter().copied().filter(|net| flat(&bodies[net])).collect();
+        let flat = |b: &Body| (b.rotation * Vector::x()).y <= ARMOR_DOT && b.has_triggers();
+        // Most items are no armor, and of the others there are few enough to put them in order again.
+        let mut vests: Vec<u32> = bodies.iter().filter(|(_, b)| flat(b)).map(|(&net, _)| net).collect();
+        vests.retain(|net| nets.binary_search(net).is_ok());
+        vests.sort_unstable();
         for armor in vests {
             if self.pickup(armor).is_none_or(|p| !is_armor(p.info.kind)) {
                 continue;
@@ -670,8 +699,17 @@ impl World {
     /// PitItemDestroyer.OnTriggerEnter.
     fn destroy_pit_items(&mut self, srv: &mut Server, nets: &[u32]) {
         let pits: Vec<_> = self.layout.pit_items().collect();
+        let near = |body: &Body, (pose, half): &(crate::layout::geometry::Pose, [f32; 3])| {
+            let reach = Vector::from(*half).norm() + body.reach * 2. + 0.1;
+            (pose.translation.vector - body.position).norm_squared() <= reach * reach
+        };
+        let bodies = &self.inventory.pickups.bodies;
+        let mut close: Vec<u32> =
+            bodies.iter().filter(|(_, body)| pits.iter().any(|pit| near(body, pit))).map(|(&net, _)| net).collect();
+        close.retain(|net| nets.binary_search(net).is_ok());
+        close.sort_unstable();
         for (pose, half) in pits {
-            for &net in nets {
+            for &net in &close {
                 let fallen = self.inventory.pickups.bodies.get(&net).is_some_and(|body| {
                     let local = pose.inverse_transform_point(&body.position.into());
                     let near = (0..3).all(|i| local[i].abs() < half[i] + body.reach);
@@ -684,8 +722,22 @@ impl World {
         }
     }
 
+    /// Whether every item and ragdoll lies where it did after the last update and nothing around them has changed.
+    pub(crate) fn pickups_rest(&self) -> bool {
+        let pickups = &self.inventory.pickups;
+        pickups.rest == Some(pickups.versions(&self.deaths.rigs)) && self.layout.scene.undisturbed() && !self.layout.any_waypoint_moved()
+    }
+
     /// Rigidbody simulation at the fixed step, then PickupStandardPhysics.UpdateServer.
     pub(crate) fn update_pickups(&mut self, srv: &mut Server, dt: f32) {
+        if self.pickups_rest() {
+            let pickups = &mut self.inventory.pickups;
+            pickups.remainder += dt;
+            while pickups.remainder >= PHYSICS_STEP {
+                pickups.remainder -= PHYSICS_STEP;
+            }
+            return;
+        }
         let pickups = &mut self.inventory.pickups;
         let settling = pickups.waiting.values().any(|b| !b.frozen && !b.sleeping);
         if pickups.bodies.is_empty() && self.deaths.rigs.is_empty() && !settling {
@@ -699,7 +751,8 @@ impl World {
         let pickups = &mut self.inventory.pickups;
         // Pickups are children of the elevator chamber they rest in, and
         // PickupStandardPhysics.OnWaypointMoved turns their velocity with it.
-        for body in pickups.bodies.values_mut().filter(|b| b.waypoint != 0 && !b.kinematic) {
+        let moving = self.layout.any_waypoint_moved();
+        for body in pickups.bodies.values_mut().filter(|b| moving && b.waypoint != 0 && !b.kinematic) {
             if let Some(delta) = self.layout.waypoint_delta(body.waypoint) {
                 body.position = (delta * rapier3d::na::Point3::from(body.position)).coords;
                 body.rotation = delta.rotation * body.rotation;
@@ -721,6 +774,12 @@ impl World {
         }
         let pickups = &mut self.inventory.pickups;
         pickups.waiting.extend(nets.drain(spawned..).filter_map(|net| pickups.bodies.remove_entry(&net)));
+        // Plugins can put things where no numbers are left to say where that is. Nobody could get them there.
+        let lost: Vec<u32> = nets.iter().copied().filter(|net| self.inventory.pickups.bodies.get(net).is_some_and(Body::lost)).collect();
+        for &net in &lost {
+            self.destroy_pickup(srv, net);
+        }
+        nets.retain(|net| !lost.contains(net));
         for &net in &nets {
             let body = self.inventory.pickups.bodies.get_mut(&net).unwrap();
             // BodyArmorPickup.Update.
@@ -744,22 +803,20 @@ impl World {
         self.destroy_pit_items(srv, &nets);
         let now = srv.local_time();
         for net in nets {
-            let Some(mut body) = self.inventory.pickups.bodies.get(&net).cloned() else {
+            let Some(body) = self.inventory.pickups.bodies.get(&net).filter(|b| !b.kinematic) else {
                 continue;
             };
-            if body.kinematic {
-                continue;
-            }
             if let Some(identity) = srv.identity_mut(net) {
                 identity.position = body.position.into();
                 identity.rotation = components(&body.rotation);
             }
             let sleeping = body.sleeping || body.frozen;
+            if sleeping && body.prev_sleeping {
+                continue;
+            }
+            let mut body = body.clone();
             let mut destroy = false;
             if sleeping {
-                if body.prev_sleeping {
-                    continue;
-                }
                 body.ever_decelerated = true;
                 let mut w = NetworkWriter::new();
                 destroy = !self.write_rigidbody(&mut body, &mut w);
@@ -792,6 +849,27 @@ impl World {
                 self.destroy_pickup(srv, net);
             }
         }
+        let pickups = &self.inventory.pickups;
+        let still = |b: &Body| {
+            (b.kinematic || (b.sleeping || b.frozen) && b.prev_sleeping)
+                && b.release.is_none()
+                && b.contacts.is_empty()
+                && b.glass.is_empty()
+                && b.buttons.is_empty()
+        };
+        let rest = pickups.bodies.values().all(still)
+            && pickups.waiting.values().all(|b| b.sleeping || b.frozen)
+            && self.deaths.rigs.rest()
+            && {
+                // The simulation only learns in a step who came and who went. The order in which it does decides on the last
+                // digits of whatever moves next, so nobody may rest before.
+                let simulation = self.layout.scene.simulation();
+                simulation.all(|id| exists(id, &pickups.bodies, &self.deaths.rigs))
+                    && pickups.bodies.iter().all(|(&net, b)| flies(b) || simulation.contains(net))
+                    && self.deaths.rigs.simulated(&simulation)
+            };
+        let versions = pickups.versions(&self.deaths.rigs);
+        self.inventory.pickups.rest = rest.then_some(versions);
     }
 }
 

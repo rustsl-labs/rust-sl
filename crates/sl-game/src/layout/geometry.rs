@@ -9,9 +9,10 @@ use super::{
 use rapier3d::{
     na::{DMatrix, Quaternion},
     parry::{
-        bounding_volume::BoundingVolume,
-        partitioning::{Qbvh, QbvhUpdateWorkspace},
+        bounding_volume::{BoundingVolume, SimdAabb},
+        partitioning::{Qbvh, QbvhUpdateWorkspace, SimdVisitStatus, SimdVisitor},
         query::{cast_shapes, visitors::BoundingVolumeIntersectionsVisitor, ShapeCastOptions},
+        simba::simd::{SimdBool, SimdPartialOrd, SimdValue},
     },
     prelude::*,
 };
@@ -50,6 +51,8 @@ pub(crate) const MOVEMENT: u128 = PLAYER_SOLID;
 /// (Scp173MovementModule.TpMask and other player-collision masks without
 /// SCP-only barriers).
 pub(crate) const NATIVE_PLAYER_NO_SCP_ONLY: u32 = 1 << 17;
+/// The query word of a player that nothing solid lets through, the same shapes as `PLAYER_SOLID`.
+const EVERY_PLAYER_SOLID: u32 = 1 << 16;
 #[derive(Default)]
 pub(crate) struct Queries {
     native: std::cell::RefCell<Option<sl_physics::Scene>>,
@@ -61,6 +64,8 @@ pub(crate) struct Queries {
     stale: bool,
     /// The triggers of every PitKiller and their bounds.
     pits: Vec<(ColliderHandle, Aabb)>,
+    /// The same bounds, four at a time.
+    pit_groups: Vec<SimdAabb>,
     /// Changes when a region already streamed into `native` may miss a collider.
     epoch: u64,
     moved: Moved,
@@ -127,12 +132,18 @@ impl Queries {
         self.invalidate();
         let pits = set.iter().filter(|(_, c)| c.user_data & PIT != 0);
         self.pits = pits.map(|(h, c)| (h, c.compute_aabb())).collect();
+        self.group_pits();
         self.moved.placed.clear();
         self.stale = false;
         self.native.get_mut().take();
         self.simulation.get_mut().take();
         self.tree
             .clear_and_rebuild(set.iter().map(|(id, c)| (id, c.compute_aabb())), 0.);
+    }
+    fn group_pits(&mut self) {
+        let nowhere = Aabb::new_invalid();
+        let group = |four: &[(ColliderHandle, Aabb)]| std::array::from_fn(|i| four.get(i).map_or(nowhere, |p| p.1));
+        self.pit_groups = self.pits.chunks(SIMD_WIDTH).map(|four| SimdAabb::from(group(four))).collect();
     }
     fn update_incremental(&mut self, set: &ColliderSet, handles: &[ColliderHandle]) {
         self.follow(set, handles);
@@ -147,6 +158,7 @@ impl Queries {
             if c.user_data & PIT != 0 {
                 self.pits.retain(|pit| pit.0 != h);
                 self.pits.push((h, c.compute_aabb()));
+                self.group_pits();
             }
             // Animators at the end of a clip keep posing the same leaves.
             if !self.moved.record(h, c) {
@@ -197,6 +209,51 @@ impl Queries {
             &mut BoundingVolumeIntersectionsVisitor::new(bounds, &mut callback),
             stack,
         );
+    }
+}
+/// How far from a moving shape something still counts as close to it, in meters. More than any test is off.
+const NEAR_MARGIN: f32 = 0.01;
+/// Visits only what a box touches on its way, instead of all in the bounds of the whole way.
+struct Swept<'a, F> {
+    from: Point<SimdReal>,
+    inverse: Vector<SimdReal>,
+    half: Vector<SimdReal>,
+    bounds: SimdAabb,
+    test: &'a mut F,
+}
+impl<'a, F> Swept<'a, F> {
+    fn new(from: Point<f32>, motion: Vector<f32>, half: Vector<f32>, bounds: &Aabb, test: &'a mut F) -> Self {
+        // A direction of zero leaves a slab at a huge distance, or never.
+        let inverse = motion.map(|v| 1. / if v.abs() < 1e-12 { 1e-12 } else { v });
+        Self {
+            from: Point::splat(from),
+            inverse: Vector::splat(inverse),
+            half: Vector::splat(half),
+            bounds: SimdAabb::splat(*bounds),
+            test,
+        }
+    }
+}
+impl<D, F: FnMut(&D) -> bool> SimdVisitor<D, SimdAabb> for Swept<'_, F> {
+    fn visit(&mut self, boxes: &SimdAabb, leaves: Option<[Option<&D>; SIMD_WIDTH]>) -> SimdVisitStatus {
+        let (mut enter, mut leave) = (SimdReal::splat(0.), SimdReal::splat(1.));
+        for axis in 0..3 {
+            let a = (boxes.mins[axis] - self.half[axis] - self.from[axis]) * self.inverse[axis];
+            let b = (boxes.maxs[axis] + self.half[axis] - self.from[axis]) * self.inverse[axis];
+            enter = enter.simd_max(a.simd_min(b));
+            leave = leave.simd_min(a.simd_max(b));
+        }
+        let hit = enter.simd_le(leave) & boxes.intersects(&self.bounds);
+        if let Some(leaves) = leaves {
+            let mask = hit.bitmask();
+            for (i, leaf) in leaves.into_iter().enumerate().filter(|(i, _)| mask & (1 << i) != 0) {
+                debug_assert!(i < SIMD_WIDTH);
+                if leaf.is_some_and(|leaf| !(self.test)(leaf)) {
+                    return SimdVisitStatus::ExitEarly;
+                }
+            }
+        }
+        SimdVisitStatus::MaybeContinue(hit)
     }
 }
 /// The queries of one player, or of the scene itself.
@@ -333,6 +390,70 @@ impl Scratch {
         self.count = 0;
     }
 
+    /// Whether `sweep` of an upright capsule without skin finds anything. That takes a long way through a crowded part
+    /// of the map and none of the time: it stops at the first obstacle and only looks at what is right next to the way.
+    pub fn blocked(&mut self, scene: &Scene, capsule: &Capsule, start: Vector<f32>, motion: Vector<f32>) -> bool {
+        let at = Pose::translation(start.x, start.y, start.z);
+        let end = Pose::from_parts((start + motion).into(), at.rotation);
+        let bounds = capsule.compute_swept_aabb(&at, &end);
+        let options = ShapeCastOptions {
+            target_distance: 0.,
+            stop_at_penetration: false,
+            ..ShapeCastOptions::with_max_time_of_impact(1.)
+        };
+        let (axis, radius) = (capsule.segment.b.coords, capsule.radius);
+        let reach = |axis: Vector<f32>| axis.abs() + Vector::repeat(radius + NEAR_MARGIN);
+        let mut found = false;
+        let Self { tree, mesh: stack, ignored, count, .. } = self;
+        let mut look = |h: &ColliderHandle| {
+            let c = &scene.colliders[*h];
+            if c.user_data & (PLAYER_SOLID | OPEN) != PLAYER_SOLID || ignored[..*count].contains(&Some(*h)) {
+                return true;
+            }
+            let mut test = |other: &dyn Shape| {
+                let hit = cast_shapes(c.position(), &Vector::zeros(), other, &at, &motion, capsule, options);
+                if let Ok(Some(hit)) = hit {
+                    found |= (c.rotation() * *hit.normal1).dot(&motion) < -1e-6;
+                }
+                !found
+            };
+            let inverse = c.position().inverse();
+            let (from, way) = (inverse * Point::from(start), inverse.rotation * motion);
+            let half = reach(inverse.rotation * axis);
+            if let Some(mesh) = c.shape().as_trimesh() {
+                let mut face = |i: &u32| test(&mesh.triangle(*i));
+                let local = bounds.transform_by(&inverse);
+                mesh.qbvh().traverse_depth_first_with_stack(&mut Swept::new(from, way, half, &local, &mut face), stack);
+            } else if let Some(field) = c.shape().as_heightfield() {
+                // Cell by cell along the way. A field has too many of them to go through all in its bounds.
+                let local = bounds.transform_by(&inverse);
+                let parts = (way.x.hypot(way.z) / 2.).ceil().max(1.);
+                for part in 0..parts as u32 {
+                    let [a, b] = [part, part + 1].map(|i| from + way * (i as f32 / parts));
+                    let near = Aabb::new(a.inf(&b) - half, a.sup(&b) + half);
+                    let Some(near) = near.intersection(&local) else { continue };
+                    let mut open = true;
+                    field.map_elements_in_local_aabb(&near, &mut |_, t| {
+                        let (lo, hi) = (t.a.inf(&t.b).inf(&t.c), t.a.sup(&t.b).sup(&t.c));
+                        if open && hi.iter().zip(near.mins.iter()).all(|(a, b)| a >= b) && lo.iter().zip(near.maxs.iter()).all(|(a, b)| a <= b) {
+                            open = test(t);
+                        }
+                    });
+                    if !open {
+                        break;
+                    }
+                }
+            } else {
+                test(c.shape());
+            }
+            !found
+        };
+        debug_assert!(!scene.queries.stale, "query before `Scene::settle`");
+        let mut visitor = Swept::new(start.into(), motion, reach(axis), &bounds, &mut look);
+        scene.queries.tree.traverse_depth_first_with_stack(&mut visitor, tree);
+        found
+    }
+
     // Reuse both traversal stacks. The default best-first visitor allocates
     // a fresh priority queue for each sweep, including nested mesh queries.
     pub fn sweep(
@@ -360,8 +481,9 @@ impl Scratch {
             .loosened(skin);
         if let Some(ball) = shape.as_ball() {
             let radius = ball.radius + skin;
+            let owner = self.owner;
             if let Some(hit) = scene.native_near(&mut self.streamed, bounds, |px| {
-                px.sphere_cast(start, radius, motion, PLAYER_SOLID as u32)
+                px.sphere_cast_near(owner, start, radius, motion, [PLAYER_SOLID as u32, EVERY_PLAYER_SOLID])
             }) {
                 // Resolve initial overlap with signed witness separation. Some
                 // PhysX geometries return zero MTD even for deep contacts.
@@ -486,20 +608,11 @@ impl Reader {
     }
 }
 
-/// Shapes with this many triangles take PhysX several milliseconds to cook.
-const LARGE_MESH: usize = 4000;
-
-/// Cooks the large meshes of the facility in the background. Otherwise the
-/// first player to come near one of them holds up the frame.
-pub fn prepare_physics() {
-    std::thread::spawn(|| {
-        for ShapeRecord { shape, .. } in library().prefabs.values().flatten() {
-            let faces = shape.as_trimesh().map_or(0, |mesh| mesh.indices().len());
-            if faces >= LARGE_MESH || shape.as_heightfield().is_some() {
-                sl_physics::prepare(shape);
-            }
-        }
-    });
+/// Cooks the meshes of the facility. Otherwise the first player to come near one of them holds up the frame.
+pub(crate) fn prepare() {
+    for ShapeRecord { shape, .. } in library().prefabs.values().flatten() {
+        sl_physics::prepare(shape);
+    }
 }
 
 // geometry.py stores offsets relative to the end of the variable-length record table.
@@ -662,6 +775,8 @@ pub(crate) struct Scene {
     pub(crate) colliders: ColliderSet,
     pub(crate) queries: Queries,
     doors: HashMap<(u32, usize), Vec<ColliderHandle>>,
+    /// The same the other way round.
+    leaves: HashMap<ColliderHandle, (u32, usize)>,
     /// Static colliders of spawned prefabs by root netId.
     frames: HashMap<ColliderHandle, u32>,
     /// Colliders moved by each Animator, keyed by its placed prefab.
@@ -837,6 +952,7 @@ impl Scene {
             self.queries.evict(h);
             self.queries.tree.remove(h);
             self.queries.pits.retain(|pit| pit.0 != h);
+            self.queries.group_pits();
             self.colliders.remove(h, &mut islands, &mut bodies, false);
         }
     }
@@ -894,7 +1010,10 @@ impl Scene {
         let capsule = Capsule::new_y((half - radius).max(0.), radius);
         let at = Pose::translation(center[0], center[1], center[2]);
         let bounds = capsule.compute_aabb(&at);
-        let touched = self.queries.pits.iter().filter(|(h, area)| {
+        let all = SimdAabb::splat(bounds);
+        let groups = self.queries.pit_groups.iter().zip(self.queries.pits.chunks(SIMD_WIDTH));
+        let near = groups.filter(|(group, _)| group.intersects(&all).any()).flat_map(|(_, pits)| pits);
+        let touched = near.filter(|(h, area)| {
             if !area.intersects(&bounds) {
                 return false;
             }
@@ -911,7 +1030,7 @@ impl Scene {
     }
     /// The door view a leaf belongs to.
     pub(crate) fn leaf_view(&self, handle: ColliderHandle) -> Option<(u32, usize)> {
-        self.doors.iter().find(|(_, leaves)| leaves.contains(&handle)).map(|(&view, _)| view)
+        self.leaves.get(&handle).copied()
     }
     pub(super) fn relocate(&mut self, key: u32, handles: &[ColliderHandle], transform: Pose) {
         for (&h, record) in handles
@@ -925,6 +1044,7 @@ impl Scene {
     pub(super) fn bind_doors(&mut self, net: u32, spawn: &Spawn) {
         self.frames.extend(spawn.frames.iter().map(|&h| (h, net)));
         for (index, handles) in &spawn.doors {
+            self.leaves.extend(handles.iter().map(|&h| (h, (net, *index))));
             self.doors.insert((net, *index), handles.clone());
         }
     }
@@ -1053,6 +1173,10 @@ impl Scene {
         complete
     }
 
+    /// Whether nothing that a body in the simulation rests on is gone.
+    pub(crate) fn undisturbed(&self) -> bool {
+        self.queries.simulation.borrow().as_ref().is_some_and(|s| !s.disturbed())
+    }
     /// The rigidbody simulation, created empty after a scene rebuild.
     pub(crate) fn simulation(&self) -> std::cell::RefMut<'_, sl_physics::Simulation> {
         std::cell::RefMut::map(self.queries.simulation.borrow_mut(), |s| s.get_or_insert_with(Default::default))
@@ -1179,9 +1303,7 @@ impl Scene {
     /// The DoorVariant view above a collider: a moving leaf by component, or
     /// the root component for the static parts of a door prefab.
     pub(crate) fn door_view(&self, collider: ColliderHandle) -> Option<(u32, usize)> {
-        let leaf = self.doors.iter().find(|(_, handles)| handles.contains(&collider));
-        leaf.map(|(&view, _)| view)
-            .or_else(|| self.frames.get(&collider).map(|&net| (net, 0)))
+        self.leaf_view(collider).or_else(|| self.frames.get(&collider).map(|&net| (net, 0)))
     }
     /// Whether the collider has any of the given flags.
     pub(crate) fn flagged(&self, collider: ColliderHandle, flags: u128) -> bool {
@@ -1462,9 +1584,8 @@ fn seed_one_wall_masks() {
 #[test]
 fn physx_takes_the_colliders_of_the_map() {
     let refused = library().prefabs.iter().flat_map(|(key, records)| {
-        // The large ones take too long here.
-        let small = records.iter().filter(|r| r.shape.as_trimesh().is_none_or(|m| m.indices().len() < LARGE_MESH));
-        small.filter(|r| !sl_physics::prepare(&r.shape)).map(move |r| (key, r.flags, r.shape.compute_local_aabb().extents()))
+        let refused = records.iter().filter(|r| !sl_physics::prepare(&r.shape));
+        refused.map(move |r| (key, r.flags, r.shape.compute_local_aabb().extents()))
     });
     let refused: Vec<_> = refused.collect();
     assert!(refused.is_empty(), "{refused:?}");

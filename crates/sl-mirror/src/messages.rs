@@ -3,11 +3,36 @@ use crate::{
     Error, NetworkReader, NetworkWriter, Quaternion, Result, Vector3, WireRead, WireWrite,
 };
 
-pub fn stable_hash(text: &str) -> i32 {
-    text.encode_utf16()
-        .fold(23i32, |h, c| h.wrapping_mul(31).wrapping_add(c as i32))
+/// Of the text in UTF-16. The names of messages are known when this is compiled, and so are their hashes: use it in a `const` block.
+pub const fn stable_hash(text: &str) -> i32 {
+    const fn add(hash: i32, unit: u32) -> i32 {
+        hash.wrapping_mul(31).wrapping_add(unit as i32)
+    }
+    let bytes = text.as_bytes();
+    let (mut hash, mut i) = (23i32, 0);
+    while i < bytes.len() {
+        let first = bytes[i] as u32;
+        let (length, mut c) = match first {
+            0..0x80 => (1, first),
+            0x80..0xe0 => (2, first & 0x1f),
+            0xe0..0xf0 => (3, first & 0xf),
+            _ => (4, first & 7),
+        };
+        let end = i + length;
+        i += 1;
+        while i < end {
+            c = c << 6 | (bytes[i] & 0x3f) as u32;
+            i += 1;
+        }
+        hash = if c < 0x10000 {
+            add(hash, c)
+        } else {
+            add(add(hash, 0xd800 + ((c - 0x10000) >> 10)), 0xdc00 + ((c - 0x10000) & 0x3ff))
+        };
+    }
+    hash
 }
-pub fn message_id(full_type_name: &str) -> u16 {
+pub const fn message_id(full_type_name: &str) -> u16 {
     stable_hash(full_type_name) as u16
 }
 
@@ -17,7 +42,7 @@ pub trait NetworkMessage<'a>: Sized {
     fn write(&self, w: &mut NetworkWriter) -> Result<()>;
     fn read(r: &mut NetworkReader<'a>) -> Result<Self>;
     fn id() -> u16 {
-        message_id(Self::FULL_NAME)
+        const { message_id(Self::FULL_NAME) }
     }
     fn pack(&self, w: &mut NetworkWriter) -> Result<()> {
         w.write_u16(Self::id());

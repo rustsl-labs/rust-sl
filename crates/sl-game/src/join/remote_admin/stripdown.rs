@@ -637,7 +637,7 @@ impl World {
 /// StripdownNetworking.StripdownResponse.
 fn response(lines: &[String]) -> NetworkWriter {
     let mut w = NetworkWriter::new();
-    w.write_u16(sl_mirror::message_id("CommandSystem.Commands.RemoteAdmin.Stripdown.StripdownNetworking+StripdownResponse"));
+    w.write_u16(const { sl_mirror::message_id("CommandSystem.Commands.RemoteAdmin.Stripdown.StripdownNetworking+StripdownResponse") });
     w.write_i32(lines.len() as i32);
     for line in lines {
         // WriteString refuses longer texts; the original would throw here.

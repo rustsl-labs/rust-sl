@@ -10,7 +10,7 @@ pub(crate) fn client_message(point: SpawnPoint, state: u8, jump: bool) -> Vec<u8
     let relative = point.relative.map(|v| (v * 256.) as i16);
     let sample = Sample { waypoint: point.waypoint, relative, look: [point.horizontal(), 32768] };
     // The client always writes both fields relative to a default sample.
-    sample.write(&mut w, Sample::default(), state, jump);
+    sample.write(&mut w, ([0; 8], 0), Sample::default(), state, jump);
     w.into_vec()
 }
 
@@ -96,7 +96,7 @@ impl Replay {
             relative: relative.map(|x| (x * 256.) as i16),
             look: [0, 32768],
         }
-        .write(&mut sample, Sample::default(), state, jump);
+        .write(&mut sample, ([0; 8], 0), Sample::default(), state, jump);
         let input =
             message_id("PlayerRoles.FirstPersonControl.NetworkMessages.FpcFromClientMessage");
         self.world

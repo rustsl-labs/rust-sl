@@ -17,6 +17,8 @@ async fn staff() -> (Lobby, Spy, u32, u32) {
         "Roles: [owner]\nowner_color: red\nowner_badge: Owner\nMembers:\n - 42@steam: owner",
     ));
     l.world.sessions.get_mut(&owner).unwrap().user = Some("42@steam".into());
+    l.world.refresh_local(&mut l.server, owner, false);
+    spy.names();
     (l, spy, owner, player)
 }
 fn admin(l: &mut Lobby, id: u32, name: &str, args: &[&str]) -> Option<(bool, String)> {

@@ -86,7 +86,7 @@ impl Outline {
     /// OutlineAddMessage.
     fn message(&self, target: u32, id: i32) -> NetworkWriter {
         let mut w = NetworkWriter::new();
-        w.write_u16(message_id("Effects.Outlines.OutlineAddMessage"));
+        w.write_u16(const { message_id("Effects.Outlines.OutlineAddMessage") });
         w.write_i32(stable_hash(match self.audience {
             Audience::Everyone => "Effects.Outlines.OutlineEffect",
             Audience::Team(_) => "Effects.Outlines.TeamBasedOutlineEffect",
@@ -206,7 +206,7 @@ impl World {
             return false;
         };
         let mut w = NetworkWriter::new();
-        w.write_u16(message_id("Effects.Outlines.OutlineRemoveMessage"));
+        w.write_u16(const { message_id("Effects.Outlines.OutlineRemoveMessage") });
         w.write_u32(target);
         w.write_i32(id);
         for conn in self.outline_receivers(&outline, target) {
@@ -275,6 +275,10 @@ impl World {
         }
     }
 
+    /// Somebody may see an outline of this player.
+    pub(crate) fn has_outlines(&self, target: u32) -> bool {
+        self.outlines.controllers.get(&target).is_some_and(|c| c.active().next().is_some())
+    }
     /// OutlineEffectExtensions.CanSeeAnyOutline.
     pub(crate) fn sees_outline(&self, viewer: u32, target: u32) -> bool {
         let controller = self.outlines.controllers.get(&target);

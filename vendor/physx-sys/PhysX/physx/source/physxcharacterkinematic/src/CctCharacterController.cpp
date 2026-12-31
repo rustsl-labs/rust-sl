@@ -47,6 +47,18 @@
 #include "characterkinematic/PxControllerManager.h"	// (*)
 #include "characterkinematic/PxControllerBehavior.h"	// (*)
 #include "CctInternalStructs.h"		// (*)
+#include "PsBitUtils.h"	// rust-sl
+#include "PxQueryFiltering.h"	// rust-sl
+#include "GuBounds.h"	// rust-sl
+#include "GuIntersectionRayBox.h"	// rust-sl
+#include "GuIntersectionRay.h"	// rust-sl
+#include "GuSweepSphereTriangle.h"	// rust-sl
+#include "GuInternal.h"	// rust-sl
+#include "GuSweepTriangleUtils.h"	// rust-sl
+#include "GuIntersectionCapsuleTriangle.h"	// rust-sl
+#include "GuIntersectionTriangleBox.h"	// rust-sl
+#include "GuDistanceSegmentTriangleSIMD.h"	// rust-sl
+#include "PsVecMath.h"	// rust-sl
 
 //#define DEBUG_MTD
 #ifdef DEBUG_MTD
@@ -59,6 +71,7 @@ using namespace physx;
 using namespace Cct;
 using namespace Gu;
 using namespace Cm;
+using namespace physx::shdfnd::aos;	// rust-sl
 
 static const PxU32 gObstacleDebugColor = PxU32(PxDebugColor::eARGB_CYAN);
 //static const PxU32 gCCTBoxDebugColor = PxU32(PxDebugColor::eARGB_YELLOW);
@@ -351,6 +364,369 @@ static bool SweepBoxMesh(const SweepTest* sweep_test, const SweptVolume* volume,
 	return sweepVolumeVsMesh(sweep_test, TM, impact, dir, boxGeom, boxPose, nbTris, T, CachedIndex);
 }
 
+// rust-sl: only the triangles a sweep can reach take part in it. This many at most, then all of them do.
+static const PxU32 gMaxNear = 128;
+// rust-sl: how far beyond the swept capsule a triangle still takes part, in meters. PhysX itself uses 0.0011.
+static const PxReal gNearMargin = 0.003f;
+// rust-sl: floats for every four triangles in SweepTest::mTriangleBounds and SweepTest::mTriangleSides.
+static const PxU32 gFourBounds = 24, gFourSides = 104;
+// rust-sl: the square of the sine between two edges below which a triangle counts as too thin.
+static const PxReal gThin = 1e-6f;
+// rust-sl: a triangle that faces away from the sweep by more than this never stops it.
+static const PxReal gFacesAway = 1e-3f;
+// rust-sl: added to every speed that something is divided by.
+static const PxReal gStill = 1e-6f;
+// rust-sl: whether the controllers gather their surroundings exactly when and where those of PhysX do. The results are the
+// same up to the last digits, because those depend on the origin of what was gathered.
+static bool gLiteral = false;
+extern "C" void rustsl_set_literal(bool literal)
+{
+	gLiteral = literal;
+}
+
+// rust-sl: a triangle that a sweep can reach, and how far that certainly goes before.
+struct NearTriangle
+{
+	PxU32	mIndex;
+	PxReal	mSoonest;
+};
+
+// rust-sl: something that moves on a straight line: a sphere, or a capsule that stands upright along y.
+struct Swept
+{
+	PxVec3	mMinimum;	// of all the space it passes, relative to the origin of the triangles
+	PxVec3	mMaximum;
+	bool	mVertical;	// whether it moves up or down
+	bool	mLevel;		// or neither of that
+	Vec4V	mMin[3], mMax[3], mAt[3], mDir[3], mSlowness[3];
+	Vec4V	mTop, mBottom;	// of its axis, all the way
+	Vec4V	mHalf, mReach, mSquare, mDistance;
+	Vec4V	mAside[2];		// the level direction across the way, by x and z
+	Vec4V	mOffset[2];		// how far it is along that and along the way
+	Vec4V	mAhead;			// how much of its axis is ahead along the way
+
+	// `half` is half of the length of the axis.
+	Swept(const PxVec3& at, const PxVec3& dir, PxReal half, PxReal radius, PxReal distance)
+	{
+		const PxReal reach = radius + gNearMargin;
+		const PxVec3 extents(reach, half + reach, reach);
+		const PxVec3 end = at + dir*distance;
+		mMinimum = at.minimum(end) - extents;
+		mMaximum = at.maximum(end) + extents;
+	}
+	// What more it takes to look at triangles. Most meshes are not even near.
+	void prepare(const PxVec3& at, const PxVec3& dir, PxReal half, PxReal radius, PxReal distance)
+	{
+		const PxReal reach = radius + gNearMargin;
+		const PxVec3 end = at + dir*distance;
+		mVertical = dir.x == 0.0f && dir.z == 0.0f;
+		for(PxU32 axis=0; axis<3; axis++)
+		{
+			mMin[axis] = V4Load(mMinimum[axis]);
+			mMax[axis] = V4Load(mMaximum[axis]);
+			mAt[axis] = V4Load(at[axis]);
+			mDir[axis] = V4Load(dir[axis]);
+			mSlowness[axis] = V4Load(1.0f / (PxAbs(dir[axis]) + gStill));
+		}
+		mTop = V4Load(PxMax(at.y, end.y) + half);
+		mBottom = V4Load(PxMin(at.y, end.y) - half);
+		mHalf = V4Load(half);
+		mReach = V4Load(reach);
+		mSquare = V4Load(reach*reach);
+		mDistance = V4Load(distance);
+		const PxReal level = PxSqrt(dir.x*dir.x + dir.z*dir.z);
+		const PxReal shorten = level > 1e-3f ? 1.0f/level : 0.0f, asideX = -dir.z*shorten, asideZ = dir.x*shorten;
+		mAside[0] = V4Load(asideX);
+		mAside[1] = V4Load(asideZ);
+		mOffset[0] = V4Load(asideX*at.x + asideZ*at.z);
+		mOffset[1] = V4Load(dir.dot(at));
+		mAhead = V4Load(PxAbs(dir.y)*half);
+		mLevel = dir.y == 0.0f;
+	}
+	PX_FORCE_INLINE bool misses(const TouchedMesh& mesh) const
+	{
+		return	mesh.mMinimum.x > mMaximum.x || mesh.mMinimum.y > mMaximum.y || mesh.mMinimum.z > mMaximum.z ||
+				mesh.mMaximum.x < mMinimum.x || mesh.mMaximum.y < mMinimum.y || mesh.mMaximum.z < mMinimum.z;
+	}
+	// Which of four triangles it can reach, by their numbers from SweepTest::updateBounds, and how far it certainly gets before.
+	// As long as there is a gap along one direction, nothing touches: along x, y and z, along the normal of the triangle, along
+	// the way, across it and across the edges. Where the direction is level, only the width of the capsule at the height of the
+	// triangle counts. A triangle that faces away stops nothing.
+	template<bool vertical> PX_FORCE_INLINE PxU32 reaches(const PxF32* PX_RESTRICT four, const PxF32* PX_RESTRICT sides, PxF32* PX_RESTRICT soonest) const
+	{
+		const Vec4V loX = V4LoadU(four), loY = V4LoadU(four + 4), loZ = V4LoadU(four + 8);
+		const Vec4V hiX = V4LoadU(four + 12), hiY = V4LoadU(four + 16), hiZ = V4LoadU(four + 20);
+		BoolV off = BOr(V4IsGrtr(loX, mMax[0]), V4IsGrtr(mMin[0], hiX));
+		off = BOr(off, BOr(V4IsGrtr(loY, mMax[1]), V4IsGrtr(mMin[1], hiY)));
+		off = BOr(off, BOr(V4IsGrtr(loZ, mMax[2]), V4IsGrtr(mMin[2], hiZ)));
+		if(BGetBitMask(off) == 15)
+			return 0;
+
+		const Vec4V zero = V4Zero(), still = V4Load(gStill);
+		const Vec4V nx = V4LoadU(sides), ny = V4LoadU(sides + 4), nz = V4LoadU(sides + 8);
+		const Vec4V least = V4LoadU(sides + 12), most = V4LoadU(sides + 16);
+		const Vec4V along = V4Add(V4Add(V4Mul(nx, mDir[0]), V4Mul(ny, mDir[1])), V4Mul(nz, mDir[2]));
+		const Vec4V begins = V4Add(V4Add(V4Mul(nx, mAt[0]), V4Mul(ny, mAt[1])), V4Mul(nz, mAt[2]));
+		const Vec4V ends = V4Add(begins, V4Mul(along, mDistance));
+		const Vec4V thick = V4Add(V4Mul(V4Abs(ny), mHalf), mReach);
+		off = BOr(off, V4IsGrtr(along, V4Load(gFacesAway)));
+		off = BOr(off, V4IsGrtr(V4Sub(V4Min(begins, ends), thick), most));
+		off = BOr(off, V4IsGrtr(least, V4Add(V4Max(begins, ends), thick)));
+		if(BGetBitMask(off) == 15)
+			return 0;
+
+		const Vec4V level = V4Max(V4Max(V4Sub(loY, mTop), V4Sub(mBottom, hiY)), zero);
+		const Vec4V width = V4Sqrt(V4Max(V4Sub(mSquare, V4Mul(level, level)), zero));
+		const Vec4V apartX = V4Max(V4Sub(loX, mAt[0]), V4Sub(mAt[0], hiX)), apartZ = V4Max(V4Sub(loZ, mAt[2]), V4Sub(mAt[2], hiZ));
+		const Vec4V apartY = V4Sub(V4Max(V4Sub(loY, mAt[1]), V4Sub(mAt[1], hiY)), mHalf);
+		Vec4V aside = V4Max(V4Max(apartX, apartZ), zero);
+		Vec4V time = V4Div(V4Sub(V4Sub(begins, most), thick), V4Add(V4Abs(along), still));
+		time = V4Max(time, V4Mul(V4Sub(apartY, mReach), mSlowness[1]));
+		if(!vertical)
+		{
+			time = V4Max(time, V4Mul(V4Sub(apartX, width), mSlowness[0]));
+			time = V4Max(time, V4Mul(V4Sub(apartZ, width), mSlowness[2]));
+			Vec4V aside[3], ahead[3];
+			for(PxU32 k=0; k<3; k++)
+			{
+				const Vec4V x = V4LoadU(sides + 68 + k*12), y = V4LoadU(sides + 72 + k*12), z = V4LoadU(sides + 76 + k*12);
+				aside[k] = V4Add(V4Mul(x, mAside[0]), V4Mul(z, mAside[1]));
+				ahead[k] = V4Add(V4Add(V4Mul(x, mDir[0]), V4Mul(y, mDir[1])), V4Mul(z, mDir[2]));
+			}
+			off = BOr(off, V4IsGrtr(V4Sub(V4Min(V4Min(aside[0], aside[1]), aside[2]), mOffset[0]), width));
+			off = BOr(off, V4IsGrtr(V4Sub(mOffset[0], V4Max(V4Max(aside[0], aside[1]), aside[2])), width));
+			const Vec4V front = mLevel ? width : V4Add(mReach, mAhead);
+			time = V4Max(time, V4Sub(V4Sub(V4Min(V4Min(ahead[0], ahead[1]), ahead[2]), mOffset[1]), front));
+			off = BOr(off, V4IsGrtr(V4Sub(mOffset[1], V4Max(V4Max(ahead[0], ahead[1]), ahead[2])), front));
+			off = BOr(off, V4IsGrtr(time, mDistance));
+			if(BGetBitMask(off) == 15)
+				return 0;
+		}
+		for(const PxF32* edge=sides+20; edge!=sides+68; edge+=16)
+		{
+			const Vec4V x = V4LoadU(edge), z = V4LoadU(edge + 4), from = V4LoadU(edge + 8), to = V4LoadU(edge + 12);
+			const Vec4V here = V4Add(V4Mul(x, mAt[0]), V4Mul(z, mAt[2]));
+			const Vec4V apart = V4Max(V4Sub(from, here), V4Sub(here, to));
+			if(vertical)
+			{
+				aside = V4Max(aside, apart);
+				continue;
+			}
+			const Vec4V speed = V4Add(V4Mul(x, mDir[0]), V4Mul(z, mDir[2]));
+			const Vec4V there = V4Add(here, V4Mul(speed, mDistance));
+			off = BOr(off, V4IsGrtr(V4Sub(from, V4Max(here, there)), width));
+			off = BOr(off, V4IsGrtr(V4Sub(V4Min(here, there), to), width));
+			time = V4Max(time, V4Div(V4Sub(apart, width), V4Add(V4Abs(speed), still)));
+		}
+		if(vertical)
+		{
+			// So far from the axis only a higher part of the round end comes to it.
+			off = BOr(off, V4IsGrtr(aside, mReach));
+			time = V4Max(time, V4Sub(apartY, V4Sqrt(V4Max(V4Sub(mSquare, V4Mul(aside, aside)), zero))));
+		}
+		V4StoreU(time, soonest);
+		return BGetBitMask(off) ^ 15;
+	}
+	template<bool vertical> PX_FORCE_INLINE PxU32 gather(const SweepTest& test, const TouchedMesh& mesh, NearTriangle* PX_RESTRICT near) const
+	{
+		PxU32 nb = 0;
+		PxF32 soonest[4];
+		const PxF32* bounds = test.mTriangleBounds.begin() + mesh.mIndexBounds*gFourBounds;
+		const PxF32* sides = test.mTriangleSides.begin() + mesh.mIndexBounds*gFourSides;
+		const bool prepared = test.mNearOf == test.mGathered &&
+			mMinimum.x >= mesh.mNearMinimum.x && mMinimum.y >= mesh.mNearMinimum.y && mMinimum.z >= mesh.mNearMinimum.z &&
+			mMaximum.x <= mesh.mNearMaximum.x && mMaximum.y <= mesh.mNearMaximum.y && mMaximum.z <= mesh.mNearMaximum.z;
+		const PxU32* fours = test.mNear.begin() + mesh.mNearStart;
+		const PxU32 nbFours = prepared ? mesh.mNearCount : (mesh.mNbTris + 3) / 4;
+		for(PxU32 i=0; i<nbFours && nb<=gMaxNear; i++)
+		{
+			const PxU32 four = prepared ? fours[i] : i;
+			for(PxU32 mask = reaches<vertical>(bounds + four*gFourBounds, sides + four*gFourSides, soonest); mask; mask &= mask - 1)
+			{
+				const PxU32 lane = Ps::lowestSetBit(mask);
+				near[nb].mIndex = four*4 + lane;
+				near[nb++].mSoonest = soonest[lane];
+			}
+		}
+		return nb;
+	}
+	// Writes down the triangles of a mesh that it can reach, in their order. Returns how many there are, or more than gMaxNear
+	// if that is too many.
+	PxU32 gather(const SweepTest& test, const TouchedMesh& mesh, NearTriangle* PX_RESTRICT near) const
+	{
+		return mVertical ? gather<true>(test, mesh, near) : gather<false>(test, mesh, near);
+	}
+};
+
+// rust-sl: Gu::sweepCapsuleTriangles for the triangles that an upright capsule can reach. It takes the same steps in the same
+// order and leaves out what cannot change the outcome: a triangle that it reaches later than the best one so far, by more than
+// what PhysX puts up with for a better angle. If the last digits do not matter, neither does one that it reaches at the same time
+// under no better angle, and once the plane of a triangle is reached inside of it, no other part of it comes first.
+static bool sweepUpright(const PxTriangle* PX_RESTRICT T, const NearTriangle* PX_RESTRICT near, PxU32 nb, const Gu::Capsule& capsule, const PxVec3& unitDir, PxReal distance, PxSweepHit& hit)
+{
+	const PxVec3 extrusionDir = (capsule.p0 - capsule.p1)*0.5f;
+	const PxReal halfHeight = extrusionDir.magnitude();
+	bool mustExtrude = halfHeight!=0.0f;
+	PX_ASSERT(mustExtrude);
+	{
+		const PxVec3 capsuleAxis = extrusionDir/halfHeight;
+		const PxReal colinearity = PxAbs(capsuleAxis.dot(unitDir));
+		mustExtrude = (colinearity < (1.0f - 0.00001f));
+	}
+	const PxVec3 capsuleCenter = capsule.computeCenter();
+	const PxReal radius = capsule.radius;
+	const PxReal distEpsilon = GU_EPSILON_SAME_DISTANCE;
+	const PxReal similar = distEpsilon * PxMax(1.0f, distance), same = 2e-6f;
+	PxReal curT = distance;
+	PxReal bestAlignmentValue = 2.0f;
+	PxVec3 bestTriNormal(0.0f);
+	CapsuleTriangleOverlapData params;
+	params.init(capsule);
+
+	if(!mustExtrude)
+	{
+		PxU32 index = PX_INVALID_U32;
+		const PxVec3 sphereCenter = capsuleCenter + unitDir * halfHeight;
+		const PxReal dpc0 = sphereCenter.dot(unitDir);
+		for(PxU32 ii=0; ii<nb; ii++)
+		{
+			if(near[ii].mSoonest > curT + similar)
+				continue;
+			const PxU32 i = near[ii].mIndex;
+			const PxTriangle& currentTri = T[i];
+			PxVec3 triNormal;
+			currentTri.denormalizedNormal(triNormal);
+			if(triNormal.dot(unitDir) > 0.0f)
+				continue;
+			const PxReal magnitude = triNormal.magnitude();
+			const PxVec3 unitNormal = magnitude!=0.0f ? triNormal/magnitude : PxVec3(0.0f);
+			const PxReal hitDot = computeAlignmentValue(unitNormal, unitDir);
+			if(!gLiteral)
+			{
+				const PxReal plane = (unitNormal.dot(sphereCenter - currentTri.verts[0]) - radius) / (gStill - hitDot);
+				if(plane > 0.0f && plane >= curT - same && (hitDot >= bestAlignmentValue || plane > curT + similar))
+					continue;
+			}
+			if(rejectTriangle(sphereCenter, unitDir, curT, radius, currentTri.verts, dpc0))
+				continue;
+			if(near[ii].mSoonest <= 0.0f && intersectCapsuleTriangle(triNormal, currentTri.verts[0], currentTri.verts[1], currentTri.verts[2], capsule, params))
+				return setInitialOverlapResults(hit, unitDir, i);
+			if(magnitude==0.0f)
+				continue;
+			triNormal = unitNormal;
+
+			PxReal currentDistance;
+			bool unused;
+			if(!sweepSphereVSTri(currentTri.verts, triNormal, sphereCenter, radius, unitDir, currentDistance, unused, false))
+				continue;
+			if(!keepTriangle(currentDistance, hitDot, curT, bestAlignmentValue, distance, distEpsilon))
+				continue;
+
+			curT = currentDistance;
+			index = i;
+			bestAlignmentValue = hitDot;
+			bestTriNormal = triNormal;
+		}
+		PxVec3 unused;
+		return computeSphereTriangleImpactData(hit, unused, index, curT, sphereCenter, unitDir, bestTriNormal, T, false, false);
+	}
+
+	BoxPadded cullBox;
+	bool boxed = false;
+	hit.faceIndex = PX_INVALID_U32;
+	const PxReal dpc0 = capsuleCenter.dot(unitDir);
+	PxTriangle bestTri;
+	for(PxU32 ii=0; ii<nb; ii++)
+	{
+		if(near[ii].mSoonest > curT + similar)
+			continue;
+		const PxU32 i = near[ii].mIndex;
+		const PxTriangle& source = T[i];
+		PxVec3 denormalizedNormal;
+		source.denormalizedNormal(denormalizedNormal);
+		if(denormalizedNormal.dot(unitDir) > 0.0f)
+			continue;
+		PxVec3 unitNormal = denormalizedNormal;
+		unitNormal.normalize();
+		const PxReal hitDot = computeAlignmentValue(unitNormal, unitDir);
+		const PxReal plane = (unitNormal.dot(capsuleCenter - source.verts[0]) - PxAbs(unitNormal.dot(extrusionDir)) - radius) / (gStill - hitDot);
+		if(!gLiteral && plane > 0.0f && plane >= curT - same && (hitDot >= bestAlignmentValue || plane > curT + similar))
+			continue;
+
+		if(gLiteral && !boxed)
+		{
+			Box capsuleBox;
+			computeBoxAroundCapsule(capsule, capsuleBox);
+			computeSweptBox(cullBox, capsuleBox.extents, capsuleBox.center, capsuleBox.rot, unitDir, distance);
+			boxed = true;
+		}
+		if(gLiteral && !intersectTriangleBox(cullBox, source.verts[0], source.verts[1], source.verts[2]))
+			continue;
+
+		if(near[ii].mSoonest <= 0.0f && intersectCapsuleTriangle(denormalizedNormal, source.verts[0], source.verts[1], source.verts[2], capsule, params))
+			return setInitialOverlapResults(hit, unitDir, i);
+
+		// The side of the triangle that comes first, and what its edges pass over, two triangles for each of them.
+		const PxVec3 low[3] = { source.verts[0] - extrusionDir, source.verts[1] - extrusionDir, source.verts[2] - extrusionDir };
+		const PxVec3 high[3] = { source.verts[0] + extrusionDir, source.verts[1] + extrusionDir, source.verts[2] + extrusionDir };
+		const PxVec3* cap = denormalizedNormal.dot(extrusionDir) >= 0.0f ? high : low;
+		const PxVec3* const extruded[7][3] = {
+			{ cap, cap + 1, cap + 2 },
+			{ low + 1, high + 1, high + 2 }, { low + 1, high + 2, low + 2 },
+			{ low + 0, low + 2, high + 2 }, { low + 0, high + 2, high + 0 },
+			{ high + 0, high + 1, low + 1 }, { high + 0, low + 1, low + 0 } };
+
+		bool first = false;
+		for(PxU32 j=0; j<7 && !first; j++)
+		{
+			PxTriangle currentTri(*extruded[j][0], *extruded[j][1], *extruded[j][2]);
+			PxVec3 triNormal;
+			currentTri.denormalizedNormal(triNormal);
+			if(triNormal.dot(unitDir) > 0.0f)
+			{
+				if(!j)
+					continue;
+				Ps::swap(currentTri.verts[1], currentTri.verts[2]);
+				triNormal = -triNormal;
+			}
+			if(rejectTriangle(capsuleCenter, unitDir, curT, radius, currentTri.verts, dpc0))
+				continue;
+			const PxReal magnitude = triNormal.magnitude();
+			if(magnitude==0.0f)
+				continue;
+			triNormal /= magnitude;
+
+			PxReal currentDistance;
+			bool unused;
+			if(!sweepSphereVSTri(currentTri.verts, triNormal, capsuleCenter, radius, unitDir, currentDistance, unused, false))
+				continue;
+			first = !gLiteral && currentDistance <= plane + same;
+			if(!keepTriangle(currentDistance, hitDot, curT, bestAlignmentValue, distance, distEpsilon))
+				continue;
+			curT = currentDistance;
+			hit.faceIndex = i;
+			bestAlignmentValue = hitDot;
+			bestTri = currentTri;
+			bestTriNormal = unitNormal;
+		}
+	}
+	if(hit.faceIndex==PX_INVALID_U32)
+		return false;
+
+	hit.distance = curT;
+	computeSphereTriImpactData(hit.position, hit.normal, capsuleCenter, unitDir, hit.distance, bestTri);
+	const PxVec3* touched = T[hit.faceIndex].verts;
+	const PxVec3 delta = unitDir*hit.distance;
+	Vec3V pointOnSeg, pointOnTri;
+	distanceSegmentTriangleSquared(
+		V3LoadU(capsule.p0 + delta), V3LoadU(capsule.p1 + delta),
+		V3LoadU(touched[0]), V3LoadU(touched[1]), V3LoadU(touched[2]),
+		pointOnSeg, pointOnTri);
+	V3StoreU(pointOnTri, hit.position);
+	hit.flags = PxHitFlag::eNORMAL|PxHitFlag::ePOSITION;
+	return true;
+}
+
 static bool SweepCapsuleMesh(
 	const SweepTest* sweep_test, const SweptVolume* volume, const TouchedGeom* geom,
 	const PxExtendedVec3& center, const PxVec3& dir, SweptContact& impact)
@@ -363,6 +739,23 @@ static bool SweepCapsuleMesh(
 	PxU32 nbTris = TM->mNbTris;
 	if(!nbTris)
 		return false;
+
+	// rust-sl: only what the capsule can reach takes part.
+	const PxVec3& up = sweep_test->mUserParams.mUpDirection;
+	const bool upright = up.x==0.0f && up.z==0.0f && SC->mHeight>0.0f;
+	NearTriangle near[gMaxNear + 4];
+	PxU32 nbNear = gMaxNear + 1;
+	if(upright)
+	{
+		const PxVec3 at(float(center.x - TM->mOffset.x), float(center.y - TM->mOffset.y), float(center.z - TM->mOffset.z));
+		Swept swept(at, dir, 0.5f*SC->mHeight, SC->mRadius, impact.mDistance);
+		if(swept.misses(*TM))
+			return false;
+		swept.prepare(at, dir, 0.5f*SC->mHeight, SC->mRadius, impact.mDistance);
+		nbNear = swept.gather(*sweep_test, *TM, near);
+		if(!nbNear)
+			return false;
+	}
 
 	// Fetch triangle data for current mesh (the stream may contain triangles from multiple meshes)
 	const PxTriangle* T = &sweep_test->mWorldTriangles.getTriangle(TM->mIndexWorldTriangles);
@@ -377,7 +770,53 @@ static bool SweepCapsuleMesh(
 	PxTransform capsulePose;
 	relocateCapsule(capsuleGeom, capsulePose, SC, sweep_test->mUserParams.mQuatFromUp, center, TM->mOffset);
 
-	return sweepVolumeVsMesh(sweep_test, TM, impact, dir, capsuleGeom, capsulePose, nbTris, T, CachedIndex);
+	if(nbNear>gMaxNear)
+		return sweepVolumeVsMesh(sweep_test, TM, impact, dir, capsuleGeom, capsulePose, nbTris, T, CachedIndex);
+
+	// rust-sl: in the same order as before, in which the triangle that stopped the last sweep and the first one trade places.
+	NearTriangle reordered[gMaxNear + 4];
+	const NearTriangle* order = near;
+	if(CachedIndex)
+	{
+		PxU32 nb = 0;
+		for(PxU32 i=0; i<nbNear; i++)
+		{
+			if(near[i].mIndex==CachedIndex)
+				reordered[nb++] = near[i];
+		}
+		const bool zero = near[0].mIndex==0;
+		bool swapped = !zero;
+		for(PxU32 i=zero; i<nbNear; i++)
+		{
+			if(!swapped && near[i].mIndex>=CachedIndex)
+			{
+				reordered[nb++] = near[0];
+				swapped = true;
+			}
+			if(near[i].mIndex!=CachedIndex)
+				reordered[nb++] = near[i];
+		}
+		if(!swapped)
+			reordered[nb++] = near[0];
+		PX_ASSERT(nb==nbNear);
+		order = reordered;
+	}
+
+	Gu::Capsule capsule;
+	getCapsule(capsule, capsuleGeom, capsulePose);
+	PxSweepHit sweepHit;
+	if(!sweepUpright(T, order, nbNear, capsule, dir, impact.mDistance, sweepHit))
+		return false;
+	if(sweepHit.distance >= impact.mDistance)
+		return false;
+
+	impact.mDistance	= sweepHit.distance;
+	impact.mWorldNormal	= sweepHit.normal;
+	impact.setWorldPos(sweepHit.position, TM->mOffset);
+	sweep_test->mCachedTriIndex[sweep_test->mCachedTriIndexIndex] = sweepHit.faceIndex;
+	impact.mInternalIndex = sweepHit.faceIndex + TM->mIndexWorldTriangles;
+	impact.mTriangleIndex = (&sweep_test->mTriangleIndices[TM->mIndexWorldTriangles])[sweepHit.faceIndex];
+	return true;
 }
 
 static bool SweepBoxBox(const SweepTest* test, const SweptVolume* volume, const TouchedGeom* geom, const PxExtendedVec3& center, const PxVec3& dir, SweptContact& impact)
@@ -915,6 +1354,9 @@ SweepTest::SweepTest(bool registerDeletionListener) :
 	mTouchedShape		(registerDeletionListener),
 	mTouchedActor		(registerDeletionListener),
 	mSQTimeStamp		(0xffffffff),
+	mProbeMask			(0),
+	mGathered			(0),
+	mNearOf				(0xffffffff),
 	mNbFullUpdates		(0),
 	mNbPartialUpdates	(0),
 	mNbTessellation		(0),
@@ -923,6 +1365,7 @@ SweepTest::SweepTest(bool registerDeletionListener) :
 	mRegisterDeletionListener(registerDeletionListener),
 	mCctManager			(NULL)
 {
+	mProbeBounds.setEmpty();
 	mCacheBounds.setEmpty();
 	mCachedTriIndexIndex	= 0;
 	mCachedTriIndex[0] = mCachedTriIndex[1] = mCachedTriIndex[2] = 0;
@@ -1009,6 +1452,335 @@ void SweepTest::updateCachedShapesRegistration(PxU32 startIndex, bool unregister
 		const PxU8* ptr = reinterpret_cast<const PxU8*>(data);
 		ptr += GeomSizes[CurrentGeom->mType];
 		data = reinterpret_cast<const PxU32*>(ptr);
+	}
+}
+
+static void growByTheBook(PxExtendedBounds3& bounds, const PxVec3& sideVector, PxReal growth)
+{
+	const PxExtendedBounds3 worldTemporalBox = bounds;
+	// Grow the volume a bit. The temporal box here doesn't take sliding & collision response into account.
+	// In bad cases it is possible to eventually touch a portion of space not covered by this volume. Just
+	// in case, we grow the initial volume slightly. Then, additional tests are performed within the loop
+	// to make sure the TBV is always correct. There's a tradeoff between the original (artificial) growth
+	// of the volume, and the number of TBV recomputations performed at runtime...
+	scale(bounds, PxVec3(growth));
+
+	if(!sideVector.isZero())
+	{
+		const PxVec3 sn = sideVector.getNormalized();
+		float dp0 = PxAbs((worldTemporalBox.maximum - worldTemporalBox.minimum).dot(sn));
+		float dp1 = PxAbs((bounds.maximum - bounds.minimum).dot(sn));
+		dp1 -= dp0;
+		dp1 *= 0.5f * 0.9f;
+		const PxVec3 offset = sn * dp1;
+		bounds.minimum += offset;
+		bounds.maximum += offset;
+		add(bounds, worldTemporalBox);
+		PX_ASSERT(worldTemporalBox.isInside(bounds));
+	}
+}
+
+// rust-sl: how far around a move and how far ahead of it the surroundings are gathered, in meters. PhysX gathers less, but
+// then again for the pass that steps up, and in every other frame of a walk.
+// A little more below for the question that rustsl_sphere_cast answers.
+static const PxReal gAround = 0.4f, gAhead = 0.9f, gBelow = 0.2f;
+static const PxU32 gMostShapes = 512;
+void SweepTest::growCachedBounds(const PxVec3& sideVector, PxExtendedVec3& origin)
+{
+	// What the triangles would be relative to otherwise. The last digits are then the same, at least at first.
+	PxExtendedBounds3 usual = mCacheBounds;
+	growByTheBook(usual, sideVector, mVolumeGrowth);
+	getCenter(usual, origin);
+	PxExtendedBounds3 raised = mCacheBounds;
+	raised.minimum += mUserParams.mUpDirection * mUserParams.mStepOffset;
+	raised.maximum += mUserParams.mUpDirection * mUserParams.mStepOffset;
+	add(mCacheBounds, raised);
+	if(!sideVector.isZero())
+	{
+		PxExtendedBounds3 later = mCacheBounds;
+		const PxVec3 ahead = sideVector.getNormalized() * gAhead;
+		later.minimum += ahead;
+		later.maximum += ahead;
+		add(mCacheBounds, later);
+	}
+	mCacheBounds.minimum -= PxVec3(gAround);
+	mCacheBounds.maximum += PxVec3(gAround);
+	PxExtendedBounds3 lower = mCacheBounds;
+	lower.minimum += mUserParams.mUpDirection * -gBelow;
+	lower.maximum += mUserParams.mUpDirection * -gBelow;
+	add(mCacheBounds, lower);
+}
+
+// rust-sl: puts together the triangles near a move that goes up, to a side and down by so much at most. Its passes would
+// otherwise go through all of them several times.
+void SweepTest::prepareNear(const PxExtendedVec3& center, const PxVec3& extents, float up, float side, float down)
+{
+	mNear.forceSize_Unsafe(0);
+	mNearOf = mGathered;
+	const PxVec3& axis = mUserParams.mUpDirection;
+	const PxReal more = mUserParams.mContactOffset + 2.0f*gNearMargin;
+	const PxVec3 around = extents + PxVec3(side + more);
+	PxU32* data = mGeomStream.begin();
+	PxU32* last = mGeomStream.end();
+	while(data != last)
+	{
+		TouchedGeom* geom = reinterpret_cast<TouchedGeom*>(data);
+		if(geom->mType==TouchedGeomType::eMESH)
+		{
+			TouchedMesh* mesh = static_cast<TouchedMesh*>(geom);
+			const PxVec3 at(float(center.x - mesh->mOffset.x), float(center.y - mesh->mOffset.y), float(center.z - mesh->mOffset.z));
+			const PxVec3 above = at + axis*up, below = at - axis*down;
+			const PxVec3 lo = above.minimum(below) - around, hi = above.maximum(below) + around;
+			mesh->mNearMinimum = lo;
+			mesh->mNearMaximum = hi;
+			mesh->mNearStart = mNear.size();
+			mesh->mNearCount = 0;
+			const bool apart =	mesh->mMinimum.x > hi.x || mesh->mMinimum.y > hi.y || mesh->mMinimum.z > hi.z ||
+								mesh->mMaximum.x < lo.x || mesh->mMaximum.y < lo.y || mesh->mMaximum.z < lo.z;
+			if(!apart)
+			{
+				const PxU32 nb = (mesh->mNbTris + 3) / 4;
+				const PxF32* bounds = mTriangleBounds.begin() + mesh->mIndexBounds*gFourBounds;
+				PxU32* four = reserveContainerMemory(mNear, nb);
+				const Vec4V loX = V4Load(lo.x), loY = V4Load(lo.y), loZ = V4Load(lo.z);
+				const Vec4V hiX = V4Load(hi.x), hiY = V4Load(hi.y), hiZ = V4Load(hi.z);
+				for(PxU32 i=0; i<nb; i++, bounds+=gFourBounds)
+				{
+					BoolV off = BOr(V4IsGrtr(V4LoadU(bounds), hiX), V4IsGrtr(loX, V4LoadU(bounds + 12)));
+					off = BOr(off, BOr(V4IsGrtr(V4LoadU(bounds + 4), hiY), V4IsGrtr(loY, V4LoadU(bounds + 16))));
+					off = BOr(off, BOr(V4IsGrtr(V4LoadU(bounds + 8), hiZ), V4IsGrtr(loZ, V4LoadU(bounds + 20))));
+					four[mesh->mNearCount] = i;
+					mesh->mNearCount += PxU32(BGetBitMask(off) != 15);
+				}
+				mNear.forceSize_Unsafe(mesh->mNearStart + mesh->mNearCount);
+			}
+		}
+		data = reinterpret_cast<PxU32*>(reinterpret_cast<PxU8*>(data) + GeomSizes[geom->mType]);
+	}
+}
+
+// rust-sl: what rustsl_sphere_cast asks for, from the triangles that the controller knows. Those are of the same
+// shapes, relative to another origin, so the last digits differ from what the scene finds.
+//
+// PhysX prefers a triangle that faces the sphere more to one that is up to a millimeter nearer, and which of them it comes
+// across depends on the order in the mesh. Where that matters, the mesh itself has to tell. So has every convex shape: its
+// own sweep is up to a millimeter off from that of its triangles.
+int SweepTest::probeCached(const PxVec3& start, PxReal radius, const PxVec3& dir, PxReal distance, const PxBounds3& needed, PxReal& outDistance, PxVec3& outNormal) const
+{
+	static const PxReal same = 2e-5f, similar = 1.03e-3f, faces = 1e-6f;
+	PxReal best = distance;
+	bool found = false;
+	const PxU32* data = mGeomStream.begin();
+	const PxU32* last = data + mNbCachedStatic;
+	while(data != last)
+	{
+		const TouchedGeom* geom = reinterpret_cast<const TouchedGeom*>(data);
+		data = reinterpret_cast<const PxU32*>(reinterpret_cast<const PxU8*>(data) + GeomSizes[geom->mType]);
+		if(!geom->mActor)
+			return -1;
+		const PxShape* shape = reinterpret_cast<const PxShape*>(geom->mTGUserData);
+		PxReal nearest = PX_MAX_F32;
+		PxVec3 normal;
+		bool itself = true;
+		if(geom->mType == TouchedGeomType::eMESH)
+		{
+			const TouchedMesh* mesh = static_cast<const TouchedMesh*>(geom);
+			if(!mesh->mNbTris)
+				continue;
+			const PxVec3 at(float(start.x - mesh->mOffset.x), float(start.y - mesh->mOffset.y), float(start.z - mesh->mOffset.z));
+			Swept swept(at, dir, 0.0f, radius, best);
+			NearTriangle near[gMaxNear + 4];
+			if(swept.misses(*mesh))
+				continue;
+			swept.prepare(at, dir, 0.0f, radius, best);
+			const PxU32 nb = swept.gather(*this, *mesh, near);
+			if(!nb)
+				continue;
+			if(nb > gMaxNear)
+				return -1;
+			const PxGeometryType::Enum type = shape->getGeometryType();
+			if(type == PxGeometryType::eTRIANGLEMESH || type == PxGeometryType::eHEIGHTFIELD)
+			{
+				// As in Gu::sweepSphereTriangles.
+				const PxTriangle* all = &mWorldTriangles.getTriangle(mesh->mIndexWorldTriangles);
+				PxReal distances[gMaxNear + 4], aligned[gMaxNear + 4];
+				PxU32 index[gMaxNear + 4];
+				PxU32 hits = 0, first = 0;
+				for(PxU32 i=0; i<nb; i++)
+				{
+					if(near[i].mSoonest > nearest + similar)
+						continue;
+					const PxTriangle& triangle = all[near[i].mIndex];
+					PxVec3 n;
+					triangle.denormalizedNormal(n);
+					const PxReal magnitude = n.magnitude();
+					if(n.dot(dir) > 0.0f || magnitude == 0.0f)
+						continue;
+					n /= magnitude;
+					PxReal d;
+					bool direct;
+					if(!Gu::sweepSphereVSTri(triangle.verts, n, at, radius, dir, d, direct, true) || d > best)
+						continue;
+					if(d < nearest)
+					{
+						nearest = d;
+						first = hits;
+					}
+					index[hits] = near[i].mIndex;
+					distances[hits] = d;
+					aligned[hits++] = Gu::computeAlignmentValue(n, dir);
+				}
+				if(!hits)
+					continue;
+				itself = false;
+				for(PxU32 i=0; i<hits; i++)
+					itself |= distances[i] > nearest + same && distances[i] < nearest + similar && aligned[i] <= aligned[first] + faces;
+				if(!itself && nearest > 0.0f)
+				{
+					PxVec3 position;
+					Gu::computeSphereTriImpactData(position, normal, at, dir, nearest, all[index[first]]);
+				}
+			}
+		}
+		if(itself)
+		{
+			const PxTransform pose = getShapeGlobalPose(*shape, *geom->mActor);
+			const PxGeometryHolder holder = shape->getGeometry();
+			PxBounds3 bounds;
+			Gu::computeBounds(bounds, holder.any(), pose, 0.0f, NULL, 1.0f);
+			PxSweepHit hit;
+			if(!bounds.intersects(needed) ||
+				!PxGeometryQuery::sweep(dir, best, PxSphereGeometry(radius), PxTransform(start), holder.any(), pose, hit, PxHitFlag::eDEFAULT|PxHitFlag::eMTD))
+				continue;
+			nearest = hit.distance;
+			normal = hit.normal;
+		}
+		if(nearest <= 0.0f)
+			return -1;
+		if(nearest < best || !found)
+		{
+			best = nearest;
+			outNormal = normal;
+			found = true;
+		}
+	}
+	outDistance = best;
+	return found ? 1 : 0;
+}
+
+// rust-sl: for every four triangles their least corners and their greatest ones by axis; then their unit normals, from where to
+// where they go along those, and for each edge a horizontal direction across it, by x and z, and from where to where they go
+// along that, and at last their corners by axis. A triangle too thin to tell its normal well gets none, and neither does an
+// upright edge: nothing goes along none.
+void SweepTest::updateBounds(PxU32 startIndex)
+{
+	mGathered++;
+	if(!startIndex)
+	{
+		mTriangleBounds.forceSize_Unsafe(0);
+		mTriangleSides.forceSize_Unsafe(0);
+	}
+	if(startIndex>=mGeomStream.size())
+		return;
+	const Vec4V zero = V4Zero(), one = V4Load(1.0f);
+	PxU32* data = mGeomStream.begin() + startIndex;
+	PxU32* last = mGeomStream.end();
+	while(data != last)
+	{
+		TouchedGeom* geom = reinterpret_cast<TouchedGeom*>(data);
+		if(geom->mType==TouchedGeomType::eMESH)
+		{
+			TouchedMesh* mesh = static_cast<TouchedMesh*>(geom);
+			const PxU32 nb = mesh->mNbTris;
+			mesh->mIndexBounds = mTriangleBounds.size() / gFourBounds;
+			PxF32* bounds = reserveContainerMemory(mTriangleBounds, ((nb + 3) / 4) * gFourBounds);
+			PxF32* sides = reserveContainerMemory(mTriangleSides, ((nb + 3) / 4) * gFourSides);
+			const PxTriangle* triangles = nb ? &mWorldTriangles.getTriangle(mesh->mIndexWorldTriangles) : NULL;
+			Vec4V least[3], most[3];
+			for(PxU32 axis=0; axis<3; axis++)
+			{
+				least[axis] = V4Load(PX_MAX_F32);
+				most[axis] = V4Load(-PX_MAX_F32);
+			}
+			for(PxU32 i=0; i<nb; i+=4, bounds+=gFourBounds, sides+=gFourSides)
+			{
+				// By vertex and axis.
+				Vec4V v[3][4];
+				for(PxU32 k=0; k<3; k++)
+				{
+					// Every triangle can be read four floats at a time: another one or its padding follows.
+					for(PxU32 t=0; t<4; t++)
+						v[k][t] = V4LoadU(&triangles[PxMin(i + t, nb - 1)].verts[k].x);
+					V4Transpose(v[k][0], v[k][1], v[k][2], v[k][3]);
+				}
+				Vec4V e[2][3];
+				for(PxU32 axis=0; axis<3; axis++)
+				{
+					const Vec4V lo = V4Min(V4Min(v[0][axis], v[1][axis]), v[2][axis]);
+					const Vec4V hi = V4Max(V4Max(v[0][axis], v[1][axis]), v[2][axis]);
+					V4StoreU(lo, bounds + axis*4);
+					V4StoreU(hi, bounds + 12 + axis*4);
+					least[axis] = V4Min(least[axis], lo);
+					most[axis] = V4Max(most[axis], hi);
+					e[0][axis] = V4Sub(v[1][axis], v[0][axis]);
+					e[1][axis] = V4Sub(v[2][axis], v[0][axis]);
+				}
+				Vec4V n[3], size[2], square = zero;
+				for(PxU32 axis=0; axis<3; axis++)
+				{
+					const PxU32 y = (axis + 1) % 3, z = (axis + 2) % 3;
+					n[axis] = V4Sub(V4Mul(e[0][y], e[1][z]), V4Mul(e[0][z], e[1][y]));
+					square = V4Add(square, V4Mul(n[axis], n[axis]));
+				}
+				for(PxU32 k=0; k<2; k++)
+					size[k] = V4Add(V4Add(V4Mul(e[k][0], e[k][0]), V4Mul(e[k][1], e[k][1])), V4Mul(e[k][2], e[k][2]));
+				const BoolV flat = BAnd(V4IsGrtr(square, V4Mul(V4Load(gThin), V4Mul(size[0], size[1]))), V4IsGrtr(square, V4Load(1e-24f)));
+				const Vec4V inverse = V4Sel(flat, V4Div(one, V4Sqrt(V4Sel(flat, square, one))), zero);
+				for(PxU32 axis=0; axis<3; axis++)
+				{
+					n[axis] = V4Mul(n[axis], inverse);
+					V4StoreU(n[axis], sides + axis*4);
+				}
+				Vec4V at[3];
+				for(PxU32 k=0; k<3; k++)
+					at[k] = V4Add(V4Add(V4Mul(n[0], v[k][0]), V4Mul(n[1], v[k][1])), V4Mul(n[2], v[k][2]));
+				V4StoreU(V4Min(V4Min(at[0], at[1]), at[2]), sides + 12);
+				V4StoreU(V4Max(V4Max(at[0], at[1]), at[2]), sides + 16);
+				for(PxU32 k=0; k<3; k++)
+				{
+					const PxU32 next = (k + 1) % 3;
+					const Vec4V x = V4Sub(v[next][0], v[k][0]), z = V4Sub(v[next][2], v[k][2]);
+					const Vec4V length = V4Add(V4Mul(x, x), V4Mul(z, z));
+					const BoolV slanted = V4IsGrtr(length, V4Load(1e-8f));
+					const Vec4V shorten = V4Sel(slanted, V4Div(one, V4Sqrt(V4Sel(slanted, length, one))), zero);
+					const Vec4V acrossX = V4Neg(V4Mul(z, shorten)), acrossZ = V4Mul(x, shorten);
+					for(PxU32 c=0; c<3; c++)
+						at[c] = V4Add(V4Mul(acrossX, v[c][0]), V4Mul(acrossZ, v[c][2]));
+					PxF32* edge = sides + 20 + k*16;
+					V4StoreU(acrossX, edge);
+					V4StoreU(acrossZ, edge + 4);
+					V4StoreU(V4Min(V4Min(at[0], at[1]), at[2]), edge + 8);
+					V4StoreU(V4Max(V4Max(at[0], at[1]), at[2]), edge + 12);
+				}
+				for(PxU32 k=0; k<3; k++)
+				{
+					for(PxU32 axis=0; axis<3; axis++)
+						V4StoreU(v[k][axis], sides + 68 + k*12 + axis*4);
+				}
+				// Where there is no triangle, nothing comes that far.
+				for(PxU32 k=nb-i; k<4; k++)
+					bounds[k] = PX_MAX_F32;
+			}
+			for(PxU32 axis=0; axis<3; axis++)
+			{
+				PxF32 lo[4], hi[4];
+				V4StoreU(least[axis], lo);
+				V4StoreU(most[axis], hi);
+				mesh->mMinimum[axis] = PxMin(PxMin(lo[0], lo[1]), PxMin(lo[2], lo[3]));
+				mesh->mMaximum[axis] = PxMax(PxMax(hi[0], hi[1]), PxMax(hi[2], hi[3]));
+			}
+		}
+		data = reinterpret_cast<PxU32*>(reinterpret_cast<PxU8*>(data) + GeomSizes[geom->mType]);
 	}
 }
 
@@ -1245,8 +2017,11 @@ void SweepTest::updateTouchedGeoms(	const InternalCBData_FindTouchedGeom* userDa
 			filter.mStaticShapes	= false;
 			if(filters.mFilterFlags & PxQueryFlag::eDYNAMIC)
 				filter.mDynamicShapes	= true;
-			findTouchedGeometry(userData, DYNAMIC_BOX, mWorldTriangles, mTriangleIndices, mGeomStream, filter, mUserParams, mNbTessellation);
+			// rust-sl: without them there is nothing to find.
+			if(filter.mDynamicShapes)
+				findTouchedGeometry(userData, DYNAMIC_BOX, mWorldTriangles, mTriangleIndices, mGeomStream, filter, mUserParams, mNbTessellation);
 			updateCachedShapesRegistration(mNbCachedStatic, false);
+			updateBounds(mNbCachedStatic);
 
 			findTouchedObstacles(userObstacles, DYNAMIC_BOX);
 
@@ -1261,27 +2036,13 @@ void SweepTest::updateTouchedGeoms(	const InternalCBData_FindTouchedGeom* userDa
 		// Cache BV used for the query
 		mCacheBounds = worldTemporalBox;
 
-		// Grow the volume a bit. The temporal box here doesn't take sliding & collision response into account.
-		// In bad cases it is possible to eventually touch a portion of space not covered by this volume. Just
-		// in case, we grow the initial volume slightly. Then, additional tests are performed within the loop
-		// to make sure the TBV is always correct. There's a tradeoff between the original (artificial) growth
-		// of the volume, and the number of TBV recomputations performed at runtime...
-		scale(mCacheBounds, PxVec3(mVolumeGrowth));
-//		scale(mCacheBounds, PxVec3(mVolumeGrowth, 1.0f, mVolumeGrowth));
-
-		if(1 && !sideVector.isZero())
+		PxExtendedVec3 origin;
+		if(!gLiteral)
+			growCachedBounds(sideVector, origin);
+		else
 		{
-			const PxVec3 sn = sideVector.getNormalized();
-			float dp0 = PxAbs((worldTemporalBox.maximum - worldTemporalBox.minimum).dot(sn));
-			float dp1 = PxAbs((mCacheBounds.maximum - mCacheBounds.minimum).dot(sn));
-			dp1 -= dp0;
-			dp1 *= 0.5f * 0.9f;
-			const PxVec3 offset = sn * dp1;
-//			printf("%f %f %f\n", offset.x, offset.y, offset.z);
-			mCacheBounds.minimum += offset;
-			mCacheBounds.maximum += offset;
-			add(mCacheBounds, worldTemporalBox);
-			PX_ASSERT(worldTemporalBox.isInside(mCacheBounds));
+			growByTheBook(mCacheBounds, sideVector, mVolumeGrowth);
+			getCenter(mCacheBounds, origin);
 		}
 
 		updateCachedShapesRegistration(0, true);
@@ -1302,7 +2063,7 @@ void SweepTest::updateTouchedGeoms(	const InternalCBData_FindTouchedGeom* userDa
 		if(filters.mFilterFlags & PxQueryFlag::eSTATIC)
 			filter.mStaticShapes	= true;
 		filter.mDynamicShapes	= false;
-		findTouchedGeometry(userData, mCacheBounds, mWorldTriangles, mTriangleIndices, mGeomStream, filter, mUserParams, mNbTessellation);
+		findTouchedGeometry(userData, mCacheBounds, mWorldTriangles, mTriangleIndices, mGeomStream, filter, mUserParams, mNbTessellation, &origin, gLiteral ? 100 : gMostShapes);
 
 		mNbCachedStatic = mGeomStream.size();
 		mNbCachedT = mWorldTriangles.size();
@@ -1311,9 +2072,12 @@ void SweepTest::updateTouchedGeoms(	const InternalCBData_FindTouchedGeom* userDa
 		filter.mStaticShapes	= false;
 		if(filters.mFilterFlags & PxQueryFlag::eDYNAMIC)
 			filter.mDynamicShapes	= true;
-		findTouchedGeometry(userData, DYNAMIC_BOX, mWorldTriangles, mTriangleIndices, mGeomStream, filter, mUserParams, mNbTessellation);
+		// rust-sl
+		if(filter.mDynamicShapes)
+			findTouchedGeometry(userData, DYNAMIC_BOX, mWorldTriangles, mTriangleIndices, mGeomStream, filter, mUserParams, mNbTessellation);
 		// We can't early exit when no tris are touched since we also have to handle the boxes
 		updateCachedShapesRegistration(0, false);
+		updateBounds(0);
 
 		findTouchedObstacles(userObstacles, DYNAMIC_BOX);
 
@@ -1537,9 +2301,8 @@ bool SweepTest::doSweepTest(const InternalCBData_FindTouchedGeom* userData,
 					dpmax = physx::intrinsics::selectMax(dpmax, dp1);
 					dpmax = physx::intrinsics::selectMax(dpmax, dp2);
 
-					PxExtendedVec3 cacheCenter;
-					getCenter(mCacheBounds, cacheCenter);
-					const float offset = upDirection.dot(toVec3(cacheCenter));
+					// rust-sl: what the triangle is relative to, which is no longer the center of the cached bounds.
+					const float offset = upDirection.dot(toVec3(C.mGeom->mOffset));
 					mTouchedTriMin = dpmin + offset;
 					mTouchedTriMax = dpmax + offset;
 
@@ -1744,6 +2507,15 @@ PxControllerCollisionFlags SweepTest::moveCharacter(
 
 		// Gather touched geoms
 		updateTouchedGeoms(userData, userObstacles, temporalBox, filters, SideVector);
+
+		// rust-sl
+		PxExtendedBounds3 self;
+		volume.computeTemporalBox(*this, self, volume.mCenter, PxVec3(0.0f));
+		PxVec3 extents;
+		getExtents(self, extents);
+		// The next question for the floor goes deeper than the move does.
+		const float probe = volume.getType()==SweptVolumeType::eCAPSULE ? static_cast<const SweptCapsule&>(volume).mRadius + gNearMargin : 0.0f;
+		prepareNear(volume.mCenter, extents, UpVector.magnitude(), SideVector.magnitude(), PxMax(DownVector.magnitude(), probe));
 	}
 
 	// ==========[ UP PASS ]===========================
@@ -2557,3 +3329,124 @@ PxControllerCollisionFlags CapsuleController::move(const PxVec3& disp, PxF32 min
 	return Controller::move(sweptCapsule, disp, minDist, elapsedTime, filters, obstacles, mClimbingMode==PxCapsuleClimbingMode::eCONSTRAINED);
 }
 
+
+// rust-sl: the static shapes changed only within these boxes since the controller last heard, or who knows where if
+// `count` is the greatest number. Any change makes PhysX gather everything around a controller anew, wherever that was.
+// Unless it was near what the controller knows, it can go on with that.
+static const PxU32 gAnywhere = 0xffffffff;
+extern "C" void rustsl_scene_changed(PxController* of, const PxBounds3* changed, PxU32 count)
+{
+	CapsuleController* controller = static_cast<CapsuleController*>(static_cast<PxCapsuleController*>(of));
+	SweepTest& test = controller->mCctModule;
+	const PxExtendedBounds3& known = test.mCacheBounds;
+	bool near = count==gAnywhere, nearProbe = near;
+	for(PxU32 i=0; i<count && count!=gAnywhere; i++)
+	{
+		const PxVec3& lo = changed[i].minimum;
+		const PxVec3& hi = changed[i].maximum;
+		near |=	PxExtended(lo.x) <= known.maximum.x && PxExtended(lo.y) <= known.maximum.y && PxExtended(lo.z) <= known.maximum.z &&
+				PxExtended(hi.x) >= known.minimum.x && PxExtended(hi.y) >= known.minimum.y && PxExtended(hi.z) >= known.minimum.z;
+		nearProbe |= changed[i].intersects(test.mProbeBounds);
+	}
+	if(nearProbe)
+		test.mProbeBounds.setEmpty();
+	if(gLiteral)
+		return;
+	if(near)
+		test.mCacheBounds.setEmpty();
+	test.mSQTimeStamp = controller->mScene->getSceneQueryStaticTimestamp();
+}
+
+// rust-sl: the static shapes around the question for the floor below a controller, for some time.
+bool SweepTest::gatherProbe(PxScene* scene, const PxBounds3& needed, PxU32 mask)
+{
+	static const PxU32 most = 128;
+	static const PxVec3 around(1.2f, 0.4f, 1.2f);
+	mProbeShapes.clear();
+	mProbeMask = mask;
+	mProbeBounds = PxBounds3(needed.minimum - around, needed.maximum + around);
+	PX_ALIGN(16, PxU8 space[most*sizeof(PxOverlapHit)]);
+	PxOverlapHit* touches = reinterpret_cast<PxOverlapHit*>(space);
+	PxOverlapBuffer found(touches, most);
+	const PxQueryFilterData filter(PxFilterData(mask, 0, 0, 0), PxQueryFlag::eSTATIC|PxQueryFlag::eNO_BLOCK);
+	scene->overlap(PxBoxGeometry(mProbeBounds.getExtents()), PxTransform(mProbeBounds.getCenter()), found, filter);
+	const PxU32 nb = found.getNbTouches();
+	if(nb == most)
+	{
+		mProbeBounds.setEmpty();
+		return false;
+	}
+	for(PxU32 i=0; i<nb; i++)
+	{
+		ProbeShape shape;
+		shape.mShape = touches[i].shape;
+		shape.mPose = getShapeGlobalPose(*touches[i].shape, *touches[i].actor);
+		Gu::computeBounds(shape.mBounds, shape.mShape->getGeometry().any(), shape.mPose, 0.0f, NULL, 1.0f);
+		mProbeShapes.pushBack(shape);
+	}
+	return true;
+}
+
+extern "C" void rustsl_drop_actor(PxController* of)
+{
+	static_cast<CapsuleController*>(static_cast<PxCapsuleController*>(of))->dropActor();
+}
+
+// rust-sl: PxScene::sweep of a sphere against the static shapes, for one right where a controller is. Nobody has to search
+// for them again as long as the controller stays there and nothing moves. If the controller itself collides with the `same`
+// shapes, it knows their triangles. Returns 1 for a hit, 0 for none and -1 if only the scene can tell: there are too many
+// shapes, or the sphere starts inside one.
+extern "C" int rustsl_sphere_cast(PxController* of, const PxVec3* start, PxReal radius, const PxVec3* dir, PxReal distance, PxU32 mask, bool same, PxReal* outDistance, PxVec3* outNormal)
+{
+	CapsuleController* controller = static_cast<CapsuleController*>(static_cast<PxCapsuleController*>(of));
+	SweepTest& test = controller->mCctModule;
+	// The scene would do so, too.
+	if(gLiteral)
+		controller->mScene->flushQueryUpdates();
+	const PxVec3 end = *start + *dir * distance;
+	const PxReal reach = radius + gNearMargin;
+	const PxBounds3 needed(start->minimum(end) - PxVec3(reach), start->maximum(end) + PxVec3(reach));
+	const PxExtendedBounds3& known = test.mCacheBounds;
+	if(	same && !gLiteral && PxExtended(needed.minimum.x) >= known.minimum.x && PxExtended(needed.minimum.y) >= known.minimum.y &&
+		PxExtended(needed.minimum.z) >= known.minimum.z && PxExtended(needed.maximum.x) <= known.maximum.x &&
+		PxExtended(needed.maximum.y) <= known.maximum.y && PxExtended(needed.maximum.z) <= known.maximum.z)
+		return test.probeCached(*start, radius, *dir, distance, needed, *outDistance, *outNormal);
+	if((mask != test.mProbeMask || !needed.isInside(test.mProbeBounds)) && !test.gatherProbe(controller->mScene, needed, mask))
+		return -1;
+
+	const PxTransform pose(*start);
+	const PxSphereGeometry sphere(radius);
+	const PxBounds3 sphereBounds = Gu::ShapeData(sphere, pose, 0.0f).getPrunerInflatedWorldAABB();
+	PxReal best = distance;
+	PxU32 hits = 0;
+	for(const SweepTest::ProbeShape* shape = test.mProbeShapes.begin(); shape != test.mProbeShapes.end(); shape++)
+	{
+		if(!shape->mBounds.intersects(needed))
+			continue;
+		const PxGeometryHolder holder = shape->mShape->getGeometry();
+		// The same clipping to the bounds of both as in GeomQueryAny::geomHit of NpSceneQueries.cpp.
+		const PxVec3 combined = (sphereBounds.getExtents() + shape->mBounds.getExtents())*1.01f;
+		PxF32 enters, leaves;
+		if(!Gu::intersectRayAABB2(-combined, combined, sphereBounds.getCenter() - shape->mBounds.getCenter(), *dir, distance, enters, leaves) && enters > leaves)
+			continue;
+		if(enters > GU_RAY_SURFACE_OFFSET)
+			return -1;
+		PxSweepHit hit;
+		if(!PxGeometryQuery::sweep(*dir, PxMin(leaves, distance), sphere, pose, holder.any(), shape->mPose, hit, PxHitFlag::eDEFAULT|PxHitFlag::eMTD))
+			continue;
+		if(hit.distance <= 0.0f)
+			return -1;
+		hits++;
+		if(hit.distance <= best)
+		{
+			best = hit.distance;
+			*outNormal = hit.normal;
+		}
+	}
+	// The scene looks less far once it hit something. That decides which of several triangles within a millimeter it takes, and
+	// what it finds on a box or a convex in the last digits.
+	if(gLiteral && hits > 1)
+		return -1;
+	*outDistance = best;
+	return hits ? 1 : 0;
+}

@@ -86,6 +86,9 @@ struct Data {
     instances: Vec<(usize, Pose)>,
 }
 
+pub(crate) fn prepare() {
+    data();
+}
 fn data() -> &'static Data {
     type RawProbe = (i32, Vec3);
     type RawTransition = (usize, f32, bool, f32, Option<f32>, Vec<(usize, u8, f32)>);
@@ -223,6 +226,8 @@ pub(crate) struct Animator {
     params: [i32; 2],
     play: Play,
     fade: Option<Fade>,
+    /// Nothing moves until a parameter changes.
+    idle: bool,
 }
 /// The PryGate trigger of the gate controllers.
 pub(crate) const PRY: usize = 1;
@@ -236,10 +241,12 @@ impl Animator {
             params: [0; 2],
             play: Play { state: rig.start, time: 0. },
             fade: None,
+            idle: false,
         }
     }
     pub(crate) fn set(&mut self, param: usize, value: i32) {
         self.params[param] = value;
+        self.idle = false;
     }
     fn length(&self, state: usize) -> f32 {
         let state = &self.rig.states[state];
@@ -269,6 +276,9 @@ impl Animator {
     }
     /// One Animator update. Returns false while nothing can move.
     pub(crate) fn tick(&mut self, dt: f32) -> bool {
+        if self.idle {
+            return false;
+        }
         if self.fade.is_none() {
             if let Some(t) = self.next() {
                 if t.conditions.iter().any(|c| c.0 == PRY && c.1 == 1) {
@@ -278,6 +288,7 @@ impl Animator {
                 let into = Play { state: t.to, time: t.offset };
                 self.fade = Some(Fade { into, elapsed: 0., duration });
             } else if self.settled() {
+                self.idle = true;
                 return false;
             }
         }
@@ -335,6 +346,9 @@ impl Animator {
     }
     pub(crate) fn instance(&self) -> Instance {
         self.instance
+    }
+    pub(crate) fn idle(&self) -> bool {
+        self.idle
     }
     /// BasicDoor.GetExactState: Mathf.InverseLerp over DistanceFromStator.
     pub(crate) fn exact(&self, root: &Pose) -> f32 {
@@ -428,6 +442,9 @@ impl Roller {
         }
         true
     }
+    pub(crate) fn idle(&self) -> bool {
+        !self.playing
+    }
     /// EvaluateStateFromAnimations.
     fn state(&self) -> f32 {
         // The original picks the curve with CurrentState, so a door that opens
@@ -474,6 +491,10 @@ impl Mover {
         scene.animate(&super::geometry::slot(self.animator.instance(), &self.root), &self.root, &posed);
         scene.settle();
         Some(self.posed.replace(posed))
+    }
+    /// Whether `update` does nothing until the next `set`.
+    pub(crate) fn idle(&self) -> bool {
+        self.animator.idle() && self.posed.is_some()
     }
     /// How `bone` moved since `before`, in world space.
     pub(crate) fn delta(&self, before: Option<&Posed>, bone: u8) -> Pose {

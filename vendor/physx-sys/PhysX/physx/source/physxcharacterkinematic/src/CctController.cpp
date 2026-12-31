@@ -225,6 +225,17 @@ bool Controller::createProxyActor(PxPhysics& sdk, const PxGeometry& geometry, co
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
+// rust-sl: the actor stands for the controller in queries for dynamic shapes and in the simulation. Where there is neither,
+// it only costs time in every move.
+void Controller::dropActor()
+{
+	if(!mKineActor)
+		return;
+	mManager->mCCTShapes.erase(getKineShape());
+	mKineActor->release();
+	mKineActor = NULL;
+}
+
 PxShape* Controller::getKineShape() const
 {
 	// PT: TODO: cache this and avoid the virtual call

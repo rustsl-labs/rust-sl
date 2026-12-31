@@ -7,7 +7,6 @@ use crate::{
 };
 use sl_config::{FriendlyFireAction as Action, FriendlyFireDetector as Config};
 use sl_core::Server;
-use sl_plugin::types::BanKind;
 
 /// PlayerPermissions.FriendlyFireDetectorImmunity.
 const IMMUNITY: u64 = 1 << 27;
@@ -25,10 +24,10 @@ struct Detector {
     last_reset: f32,
 }
 /// What a Footprint keeps of a hub for a later ban.
-struct Known {
-    user: Option<String>,
-    address: String,
-    bypass: bool,
+pub(crate) struct Known {
+    pub(crate) user: Option<String>,
+    pub(crate) address: String,
+    pub(crate) bypass: bool,
 }
 #[derive(Default)]
 pub(crate) struct FriendlyFire {
@@ -181,48 +180,26 @@ impl World {
                 let translation = crate::damage::translations::FRIENDLY_FIRE_DETECTOR;
                 self.deal_damage(srv, id, DamageHandler::universal(crate::damage::KILL, translation));
             }
-            (Action::Kick, Some(id)) => self.ff_kick(srv, id, &config.bankick_reason),
+            (Action::Kick, Some(id)) => self.kick_player(srv, None, id, &config.bankick_reason),
             (Action::Ban, _) => self.ff_ban(srv, target, hub, config),
             _ => {}
         }
     }
-    fn ff_kick(&self, srv: &mut Server, id: u32, reason: &str) {
-        if let Some(s) = self.sessions.get(&id) {
-            srv.kick(s.conn, &format!("You have been kicked. Reason: {reason}"));
-        }
-    }
     /// BanPlayer.BanUser issued by the server console.
     fn ff_ban(&mut self, srv: &mut Server, target: &Footprint, hub: Option<u32>, config: &Config) {
-        if let Some(id) = hub.filter(|_| config.ban_time == 0) {
-            return self.ff_kick(srv, id, &config.bankick_reason);
-        }
-        let known = match hub.and_then(|id| self.sessions.get(&id)) {
-            Some(s) => Known {
-                user: s.user.clone(),
-                address: srv.connection(s.conn).map(|c| c.address()).unwrap_or_default(),
-                bypass: s.bypass_bans,
-            },
+        let (seconds, reason) = (config.ban_time, config.bankick_reason.as_str());
+        let banned = match hub {
+            Some(id) => self.ban_player(srv, None, id, seconds, reason),
             None => match self.friendly_fire.departed.remove(&target.net_id) {
-                Some(known) => known,
-                None => return,
+                Some(known) => {
+                    let nick = target.nickname.as_deref().unwrap_or_default();
+                    self.ban_known(srv, None, target.net_id, known, nick, seconds, reason)
+                }
+                None => Ok(()),
             },
         };
-        if known.bypass {
-            return;
-        }
-        let name = self.ban_nickname(target.nickname.as_deref().unwrap_or_default());
-        if self.bans().is_ok() {
-            let address = self.auth.config.ip_banning.then_some(known.address);
-            for (kind, id) in [(BanKind::Ip, address), (BanKind::UserId, known.user)] {
-                let Some(id) = id.filter(|id| !id.is_empty()) else { continue };
-                let by = (&*name, "SERVER CONSOLE");
-                if let Err(e) = self.issue_ban(srv, kind, &id, by, &config.bankick_reason, config.ban_time as u32) {
-                    tracing::error!("Failed to issue a friendly fire ban: {e}");
-                }
-            }
-        }
-        if let Some(s) = hub.and_then(|id| self.sessions.get(&id)) {
-            srv.kick(s.conn, &format!("You have been banned. Reason: {}", config.bankick_reason));
+        if let Err(e) = banned {
+            tracing::error!("Failed to issue a friendly fire ban: {e}");
         }
     }
 

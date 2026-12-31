@@ -43,7 +43,7 @@ impl Wave {
     }
     fn message(&self, index: usize, flags: u8, now: f32) -> NetworkWriter {
         let mut w = NetworkWriter::with_capacity(24);
-        w.write_u16(message_id(WAVE_MSG));
+        w.write_u16(const { message_id(WAVE_MSG) });
         w.write_i32(index as i32);
         w.write_u8(flags);
         if flags & TOKENS != 0 {
@@ -103,7 +103,7 @@ impl Default for Manager {
             queue: Queue::Idle,
             spectators: HashMap::default(),
             units: Vec::new(),
-            shuffle: crate::layout::Random::new(rand::random::<i32>() & i32::MAX),
+            shuffle: crate::layout::Random::new(crate::chance::random::<i32>() & i32::MAX),
             health_tracker: HashMap::default(),
         };
         manager.new_unit(&mut crate::unity_random::stream());
@@ -166,7 +166,7 @@ impl Manager {
 
 fn influence_message(index: usize, points: f32) -> NetworkWriter {
     let mut w = NetworkWriter::with_capacity(7);
-    w.write_u16(message_id(INFLUENCE_MSG));
+    w.write_u16(const { message_id(INFLUENCE_MSG) });
     w.write_u8(index as u8);
     w.write_f32(points);
     w
@@ -174,7 +174,7 @@ fn influence_message(index: usize, points: f32) -> NetworkWriter {
 
 fn unit_message([nato, number]: [u8; 2]) -> NetworkWriter {
     let mut w = NetworkWriter::with_capacity(5);
-    w.write_u16(message_id(UNIT_MSG));
+    w.write_u16(const { message_id(UNIT_MSG) });
     w.write_bytes(&[1, nato, number]);
     w
 }

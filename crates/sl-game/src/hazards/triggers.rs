@@ -37,6 +37,11 @@ struct Volume {
 }
 impl Volume {
     fn holds(&self, center: Vector<f32>, half: f32, radius: f32) -> bool {
+        // Nearly everybody is far from all of them.
+        let reach = self.half.norm() + half.max(radius) + 0.1;
+        if (self.pose.translation.vector - center).norm_squared() > reach * reach {
+            return false;
+        }
         let capsule = Capsule::new_y((half - radius).max(0.), radius);
         let at = Pose::translation(center.x, center.y, center.z);
         intersection_test(&at, &capsule, &self.pose, &Cuboid::new(self.half)).unwrap_or(false)
@@ -48,6 +53,8 @@ struct Gate {
     volume: Volume,
     players: Vec<u32>,
     pickups: Vec<u32>,
+    /// The version of the items that `pickups` is of.
+    seen: Option<u64>,
     /// _pickupsEntered.
     entered: HashMap<u16, f64>,
 }
@@ -82,6 +89,7 @@ impl Triggers {
                 volume,
                 players: Vec::new(),
                 pickups: Vec::new(),
+                seen: None,
                 entered: HashMap::default(),
             }),
             None => self.wires.push(volume),
@@ -218,15 +226,23 @@ impl World {
             let players: Vec<u32> = ids
                 .iter()
                 .copied()
-                .filter(|&id| self.movement.active(id))
                 .filter(|&id| {
                     let capsule = self.motor_capsule(id).zip(srv.identity(id));
                     capsule.is_some_and(|((half, radius, ..), i)| gate.volume.holds(i.position.into(), half, radius))
                 })
                 .collect();
             let bodies = &self.inventory.pickups.bodies;
-            let held = |b: &crate::inventory::pickups::Body| gate.volume.holds(b.position, 0.1, 0.1);
-            let pickups: Vec<u32> = bodies.iter().filter(|(_, b)| held(b)).map(|(&n, _)| n).collect();
+            // Those inside only change when an item moves, appears or goes.
+            let seen = Some(bodies.version());
+            if players.is_empty() && gate.players.is_empty() && gate.seen == seen && gate.entered.is_empty() {
+                continue;
+            }
+            let pickups: Vec<u32> = if gate.seen == seen {
+                gate.pickups.clone()
+            } else {
+                let held = |b: &crate::inventory::pickups::Body| gate.volume.holds(b.position, 0.1, 0.1);
+                bodies.iter().filter(|(_, b)| held(b)).map(|(&n, _)| n).collect()
+            };
             let entering = players.iter().filter(|id| !gate.players.contains(id));
             let mut alarms = entering.filter(|&&id| self.sets_off_gate(id)).count();
             let mut entered = Vec::new();
@@ -242,6 +258,7 @@ impl World {
             let gate = &mut self.hazards.triggers.gates[g];
             gate.players = players;
             gate.pickups = pickups;
+            gate.seen = seen;
             gate.entered.retain(|_, t| now - *t < PICKUP_MEMORY);
             gate.entered.extend(entered.into_iter().map(|serial| (serial, now)));
             let (net, component) = (gate.net, gate.component as u8);

@@ -443,6 +443,7 @@ mod tests {
 
     async fn flock(roles: &[Role]) -> Lobby {
         let mut l = Lobby::new(roles.len(), Default::default()).await;
+        l.world.holiday = crate::Holiday::Christmas;
         for (i, &role) in roles.iter().enumerate() {
             let id = l.players[i];
             l.set_role(id, role);

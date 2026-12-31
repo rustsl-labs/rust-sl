@@ -50,6 +50,12 @@ fn sanitize(text: &str) -> String {
         .replace('?', " [QM] ")
 }
 
+/// Plain text on one line, for staff and logs.
+fn plain(text: &str) -> String {
+    let text: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    text.replace(['<', '＜'], "[").replace(r"\u003c", "[").replace(['>', '＞'], "]").replace(r"\u003e", "]")
+}
+
 /// What a session keeps of its `AuthenticationResponse`.
 pub(crate) struct Identity {
     pub signed: Signed,
@@ -195,7 +201,7 @@ impl Report {
     /// `SubmitReport`: the URL and the DiscordWebhook.
     pub fn webhook<'a>(&self, cfg: &'a sl_config::GameConfig, endpoint: &str) -> (&'a str, String) {
         let url = if self.reporter.is_none() { &cfg.ff_detector_webhook_url } else { &cfg.report_discord_webhook_url };
-        let now = time::OffsetDateTime::now_utc();
+        let now = crate::chance::utc();
         let fields = [
             ("Server Name", cfg.report_server_name.clone()),
             ("Server Endpoint", endpoint.into()),
@@ -323,7 +329,7 @@ impl World {
             "Player {} reported player {} with reason {}.{}",
             self.logged_name(n),
             self.logged_name(target),
-            report.reason,
+            plain(&report.reason),
             if report.global() { " Sending report to Global Moderation." } else { "" }
         );
         if !report.global() {
@@ -344,7 +350,7 @@ impl World {
     fn report_notification(&mut self, srv: &mut Server, r: &Report) {
         let text = format!(
             "0!<align=center><color=red><u>REPORT RECEIVED</u></color></align>\n<color=yellow>Reporter:</color>\n{} ({})\n<color=yellow>Reported:</color>\n{} ({})\n<color=yellow>Reason:</color>\n{}",
-            r.reporter_nick, r.reporter_user, r.reported_nick, r.reported_user, r.reason
+            r.reporter_nick, r.reporter_user, r.reported_nick, r.reported_user, plain(&r.reason)
         );
         for s in self.sessions.values_mut().filter(|s| s.admin_chat && s.user.is_some()) {
             s.channel.admin_chat(srv, s.conn, &text);
@@ -387,6 +393,7 @@ mod tests {
         assert_eq!(latin("Щука ест, ok"), "Schuka est, ok");
         assert_eq!(sanitize("<@1> a_b? ~~x~~"), "(@ 1) a\u{ff3f}b [QM]  ∼∼x∼∼");
         assert_eq!(code("a`b"), "`a'b`");
+        assert_eq!(plain("<size=99>x</size>\n[SERVER] y ＜b＞ \\u003ci\\u003e"), "[size=99]x[/size] [SERVER] y [b] [i]");
     }
 
     #[tokio::test]

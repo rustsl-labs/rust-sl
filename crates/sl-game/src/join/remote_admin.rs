@@ -137,8 +137,8 @@ impl World {
         self.current_role(id).map_or(Role::None, |r| r.role)
     }
     pub(crate) fn ra_nick(&self, id: u32) -> &NicknameSync {
-        self.get::<NicknameSync>(id, 3)
-            .expect("session has a player prefab")
+        static NOBODY: std::sync::OnceLock<NicknameSync> = std::sync::OnceLock::new();
+        self.get(id, 3).unwrap_or_else(|| NOBODY.get_or_init(NicknameSync::default))
     }
     pub(crate) fn ra_targets(&self, args: &[&str]) -> (Vec<u32>, Vec<String>) {
         if args.is_empty() {

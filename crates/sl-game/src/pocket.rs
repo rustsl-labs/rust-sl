@@ -78,11 +78,15 @@ pub(crate) struct Pocket {
     attackers: HashMap<u32, Footprint>,
     inside: HashSet<(u32, usize)>,
     items: HashMap<u32, PocketItem>,
+    /// The version of the pickups that were last searched for new ones, and where the pocket was then.
+    searched: Option<(u64, Option<Vec3>)>,
     /// PlayerRoleBase.ActiveTime.
     active: HashMap<u32, f32>,
     /// Scp106PocketItemManager.ValidPositionsNonAlloc keeps stale entries.
     valid: [Vec3; 64],
 }
+/// The pocket is the only room 200 m below the facility floors.
+const POCKET_REACH: f32 = 50.;
 impl Default for Pocket {
     fn default() -> Self {
         Self {
@@ -95,6 +99,7 @@ impl Default for Pocket {
             attackers: HashMap::default(),
             inside: HashSet::default(),
             items: HashMap::default(),
+            searched: None,
             active: HashMap::default(),
             valid: [[0.; 3]; 64],
         }
@@ -160,8 +165,7 @@ impl World {
 
     /// RoomUtils.TryGetRoom(...).Name == RoomName.Pocket.
     pub(crate) fn in_pocket(&self, position: Vec3) -> bool {
-        // The pocket is the only room 200 m below the facility floors.
-        self.pocket_origin().is_some_and(|o| (position[1] - o[1]).abs() < 50.)
+        self.pocket_origin().is_some_and(|o| (position[1] - o[1]).abs() < POCKET_REACH)
     }
 
     fn fpc_position(&self, srv: &Server, id: u32) -> Option<Vec3> {
@@ -286,11 +290,14 @@ impl World {
     fn pocket_triggers(&mut self, srv: &mut Server, id: u32) {
         let alive = self.current_role(id).is_some_and(|r| r.role.is_alive());
         let position = if alive { self.fpc_position(srv, id) } else { None };
+        let at = position.and_then(|p| Some((p, self.hub_body(id)?)));
         for i in 0..self.pocket.teleports.len() {
-            let inside = position.zip(self.hub_body(id))
-                .is_some_and(|(p, body)| touches(self.pocket.teleports[i].position, p, body));
+            let inside = at.is_some_and(|(p, body)| touches(self.pocket.teleports[i].position, p, body));
             let entered = if inside { self.pocket.inside.insert((id, i)) } else {
-                self.pocket.inside.remove(&(id, i));
+                // Nobody is in one of them nearly all the time.
+                if !self.pocket.inside.is_empty() {
+                    self.pocket.inside.remove(&(id, i));
+                }
                 false
             };
             if !entered || self.pocket.active.get(&id).copied().unwrap_or(0.) < MIN_ALIVE_DURATION {
@@ -344,7 +351,7 @@ impl World {
         // Misc.CreateRandom seeds System.Random from a cryptographic source,
         // so the shared Unity stream is left untouched.
         // System.Random takes Math.Abs(seed), with Int32.MinValue as MaxValue.
-        let seed = rand::random::<i32>().checked_abs().unwrap_or(i32::MAX);
+        let seed = crate::chance::random::<i32>().checked_abs().unwrap_or(i32::MAX);
         let mut random = crate::layout::Random::new(seed);
         let count = self.auth.config.pd_exit_count;
         let tps = &mut self.pocket.teleports;
@@ -557,18 +564,23 @@ impl World {
     /// Scp106PocketItemManager.Update with OnAdded for pickups spawned inside.
     fn update_pocket_items(&mut self, srv: &mut Server) {
         let now = srv.local_time();
-        let mut nets: Vec<u32> = self.inventory.pickups.bodies.keys().copied().collect();
-        nets.sort_unstable();
-        for &net in &nets {
-            if self.pocket.items.contains_key(&net) {
+        let bodies = &self.inventory.pickups.bodies;
+        let origin = self.pocket_origin();
+        let state = Some((bodies.version(), origin));
+        // Items only come here when they move or appear.
+        let mut nets: Vec<u32> = Vec::new();
+        if self.pocket.searched != state {
+            let inside = |body: &crate::inventory::pickups::Body| origin.is_some_and(|o| (body.position.y - o[1]).abs() < POCKET_REACH);
+            let new = bodies.iter().filter(|(net, body)| inside(body) && !self.pocket.items.contains_key(net));
+            nets.extend(new.map(|(&net, _)| net));
+            nets.sort_unstable();
+            self.pocket.searched = state;
+        }
+        for net in nets {
+            let Some(template) = self.pickup(net).and_then(|p| crate::inventory::template(p.info.kind)) else {
+                self.pocket.searched = None;
                 continue;
-            }
-            let position = self.inventory.pickups.bodies[&net].position.into();
-            if !self.in_pocket(position) {
-                continue;
-            }
-            let Some(kind) = self.pickup(net).map(|p| p.info.kind) else { continue };
-            let Some(template) = crate::inventory::template(kind) else { continue };
+            };
             let rarity = template.pocket_rarity();
             let (remove, timer) = {
                 let mut rng = crate::unity_random::stream();
@@ -589,6 +601,7 @@ impl World {
             };
             if !self.in_pocket(body.position.into()) {
                 self.pocket.items.remove(&net);
+                self.pocket.searched = None;
                 continue;
             }
             let item = &self.pocket.items[&net];
@@ -599,7 +612,7 @@ impl World {
             if !item.remove && !item.warned {
                 let drop = item.drop;
                 let mut w = NetworkWriter::new();
-                w.write_u16(message_id(WARNING));
+                w.write_u16(const { message_id(WARNING) });
                 self.write_relative_position(&mut w, drop);
                 self.send_to_ready(srv, w.as_slice());
                 self.pocket.items.get_mut(&net).unwrap().warned = true;

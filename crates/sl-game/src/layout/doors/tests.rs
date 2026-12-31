@@ -226,7 +226,7 @@ async fn seed_one_doors_are_bound_and_named() {
         assert!(doors.named(name).is_some(), "{name}");
     }
     // Every view mirrors its door's SyncVars and DoorId is per object.
-    for d in &doors.list {
+    for d in doors.list.iter() {
         for &(net, c) in &d.views {
             assert_eq!(l.world.get::<DoorView>(net, c).unwrap().vars, d.vars);
         }

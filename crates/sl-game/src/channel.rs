@@ -69,7 +69,7 @@ impl Channel {
             body.extend(encrypted);
         }
         let mut w = NetworkWriter::new();
-        w.write_u16(message_id(ENVELOPE));
+        w.write_u16(const { message_id(ENVELOPE) });
         w.write_bool(self.key.is_some());
         w.write_array(Some(&body)).unwrap();
         w

@@ -8,6 +8,7 @@ use crate::{
 use sl_core::{Server, RELIABLE, UNRELIABLE};
 use sl_mirror::{message_id, NetworkWriter, WireWrite};
 use sl_plugin::{api::{Item, Player}, types::IntercomState};
+use crate::inventory::pickups::Extra;
 
 pub(crate) const MESSAGE: &str = "VoiceChat.Networking.VoiceMessage";
 const PROX: u8 = 1;
@@ -23,6 +24,18 @@ const FLAMINGO: u8 = 10;
 
 /// HumanVoiceModule.FirstProxPlayback.Source.maxDistance.
 pub(crate) const PROXIMITY_RANGE: f32 = 22.;
+/// SpatializedRadioPlaybackBase.Source.maxDistance, and a step between two packets.
+const RADIO_SOUND: f32 = 8.645 + 1.;
+
+/// RadioItem.Ranges: MinuteCostWhenIdle and MinuteCostWhenTalking.
+fn radio_cost(range: u8, talking: bool) -> f32 {
+    match (range, talking) {
+        (0, false) => 1.2,
+        (0, true) => 60.,
+        (_, false) => 10.,
+        (_, true) => 200.,
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Voice {
@@ -42,6 +55,10 @@ impl Voice {
     #[cfg(test)]
     pub(crate) fn talk(&mut self, until: f64) {
         (self.channel, self.until) = (PROX, until);
+    }
+    /// Every role has a voice of its own.
+    pub(crate) fn begin(&mut self) {
+        (self.channel, self.until) = (0, 0.);
     }
     /// VoiceModuleBase.ServerIsSending.
     pub(crate) fn sending(&self, now: f64) -> bool {
@@ -81,7 +98,7 @@ impl Default for Radio {
 impl Radio {
     fn status(self, id: u32) -> NetworkWriter {
         let mut w = NetworkWriter::new();
-        w.write_u16(message_id("InventorySystem.Items.Radio.RadioStatusMessage"));
+        w.write_u16(const { message_id("InventorySystem.Items.Radio.RadioStatusMessage") });
         w.write_i8(if self.enabled { self.range as i8 } else { -1 });
         w.write_u8(self.battery.round_ties_even() as u8);
         w.write_u32(id);
@@ -230,12 +247,7 @@ impl World {
             .sessions
             .get(&id)
             .is_some_and(|s| s.voice.speaking(srv.local_time(), RADIO));
-        let cost = match (radio.range, talking) {
-            (0, false) => 1.2,
-            (0, true) => 60.,
-            (_, false) => 10.,
-            (_, true) => 200.,
-        };
+        let cost = radio_cost(radio.range, talking);
         let prev = radio.battery.round_ties_even();
         radio.battery = (radio.battery - cost * dt / 120.).max(0.);
         radio.enabled = radio.battery > 0.;
@@ -273,6 +285,43 @@ impl World {
             return false;
         };
         a.reaches(*b, x.position, y.position)
+    }
+    /// SpatializedRadioPlaybackBase.AllInstances: where somebody without a radio can hear what is
+    /// said into the radio of `from`, which is near radios in other hands and on the ground.
+    fn sounding_radios(&self, srv: &Server, from: u32) -> Vec<[f32; 3]> {
+        let own = self.radio_serial(from).and_then(|serial| self.inventory.radios.get(&serial));
+        let (Some(own), Some(at)) = (own, srv.identity(from).map(|i| i.position)) else {
+            return Vec::new();
+        };
+        let held = self.hub_ids().into_iter().filter(|&id| id != from).filter_map(|id| {
+            let serial = self.held_serial(id);
+            let item = self.inventory(id)?.items.get(serial)?;
+            let radio = self.inventory.radios.get(&serial).filter(|_| item.kind == crate::inventory::ItemType::Radio)?;
+            Some((*radio, srv.identity(id)?.position))
+        });
+        let dropped = self.inventory.pickups.bodies.iter().filter_map(|(&net, body)| match self.pickup(net)?.extra {
+            Extra::Radio(enabled, range) => Some((Radio { enabled, range, battery: 0. }, body.position.into())),
+            _ => None,
+        });
+        held.chain(dropped).filter(|(radio, place)| own.reaches(*radio, at, *place)).map(|r| r.1).collect()
+    }
+    /// RadioPickup.LateUpdate: a radio on the ground uses its battery up.
+    pub(crate) fn drain_dropped_radios(&mut self, dt: f32) {
+        let time = &mut self.inventory.pickups.radio_time;
+        *time += dt;
+        if *time < 1. {
+            return;
+        }
+        let seconds = std::mem::take(time);
+        let nets: Vec<u32> = self.inventory.pickups.bodies.keys().copied().collect();
+        for net in nets {
+            let Some(Extra::Radio(true, range)) = self.pickup(net).map(|p| p.extra) else { continue };
+            let Some(body) = self.inventory.pickups.bodies.get_mut(&net) else { continue };
+            body.radio_battery = (body.radio_battery - seconds * radio_cost(range, false) / 60.).max(0.);
+            if body.radio_battery <= 0. {
+                self.set_pickup_extra(net, Extra::Radio(false, range));
+            }
+        }
     }
     /// Intercom.CheckRange: FPC roles within `_range` of the intercom.
     fn intercom_range(&self, srv: &Server, id: u32) -> bool {
@@ -367,14 +416,15 @@ impl World {
         match ic.state {
             icom::READY => {
                 // ReferenceHub.AllHubs.TryGetFirst(_checkPlayer).
-                let Some(id) = self.hub_ids().into_iter().find(|&n| self.intercom_check(srv, n, now)) else {
-                    return;
-                };
-                if !allowed!(self, srv, PlayerUsingIntercom { player: Player(id), state: IntercomState::Starting }) {
-                    return;
+                for id in self.hub_ids() {
+                    if self.intercom_check(srv, id, now)
+                        && allowed!(self, srv, PlayerUsingIntercom { player: Player(id), state: IntercomState::Starting })
+                    {
+                        self.intercom.speaker = id;
+                        self.set_intercom_state(srv, icom::STARTING);
+                        break;
+                    }
                 }
-                self.intercom.speaker = id;
-                self.set_intercom_state(srv, icom::STARTING);
             }
             icom::STARTING if ic.next <= now => {
                 self.intercom.sustain = now;
@@ -553,7 +603,13 @@ impl World {
             // Radio playback also mixes local speech. Keep that path for nearby non-owners.
             // LandlineCallManager.GetConnectionBetweenPlayers opens proximity
             // chat between the users of connected phones.
-            if !nearby && !self.landlines.connected(from, to) && !(resolved == RADIO && self.radio_link(srv, from, to)) {
+            // Everybody hears a radio that is near enough.
+            let radio = || {
+                let ear = self.camera_position(to).or_else(|| srv.identity(to).map(|i| i.position));
+                self.radio_link(srv, from, to)
+                    || ear.is_some_and(|ear| self.radio_sounds.iter().any(|&at| crate::tesla::distance(ear, at) <= RADIO_SOUND))
+            };
+            if !nearby && !self.landlines.connected(from, to) && !(resolved == RADIO && radio()) {
                 return None;
             }
         }
@@ -591,6 +647,7 @@ impl World {
         let global = self.intercom_perms(srv, id, channel);
         let s = self.sessions.get_mut(&id).unwrap();
         s.voice.broadcast = global;
+        self.radio_sounds = if channel == RADIO { self.sounding_radios(srv, id) } else { Vec::new() };
         let mut w = NetworkWriter::new();
         let mut previous = 0;
         for to in self.hub_ids() {
@@ -602,7 +659,7 @@ impl World {
             }
             if resolved != previous {
                 w.reset();
-                w.write_u16(message_id(MESSAGE));
+                w.write_u16(const { message_id(MESSAGE) });
                 PlayerId(speaker as i32).write_to(&mut w).unwrap();
                 w.write_u8(resolved);
                 w.write_u16(data.len() as u16);
@@ -735,6 +792,50 @@ pub(crate) mod tests {
         assert!(audio(&mut l, b).is_empty());
         l.world.radio_command(&mut l.server, a, 1);
         assert!(!l.world.voice_send(a, RADIO, l.server.local_time()));
+    }
+
+    #[tokio::test]
+    async fn radios_in_other_hands_and_on_the_ground_can_be_heard() {
+        use crate::inventory::ItemType;
+        let mut l = Lobby::new(3, Default::default()).await;
+        let [a, b, c] = l.players[..] else {
+            unreachable!()
+        };
+        let mut radio = 0;
+        for id in [a, b, c] {
+            l.set_role(id, Role::ClassD);
+        }
+        for id in [a, b] {
+            radio = l.world.server_add_item(&mut l.server, id, ItemType::Radio).unwrap();
+        }
+        // The two with a radio are far apart, and the third stands next to the second.
+        let far = l.server.identity(a).unwrap().position;
+        for (id, off) in [(b, 100.), (c, 103.)] {
+            l.server.identity_mut(id).unwrap().position = [far[0] + off, far[1], far[2]];
+        }
+        let player = l.world.player_id(a).unwrap() as u32;
+        let say = |l: &mut Lobby| {
+            l.world.relay_voice(&mut l.server, a, player, RADIO, &[42]);
+            [b, c].map(|id| audio(l, id).first().map(|m| m[1]))
+        };
+        // In a pocket it is only heard by its owner.
+        assert_eq!(say(&mut l), [Some(RADIO), None]);
+        l.world.server_select_item(&mut l.server, b, radio);
+        assert_eq!(say(&mut l), [Some(RADIO), Some(RADIO)]);
+        l.server.identity_mut(c).unwrap().position[0] += 10.;
+        assert_eq!(say(&mut l), [Some(RADIO), None]);
+        l.server.identity_mut(c).unwrap().position[0] -= 10.;
+        // On the ground it goes on, until the battery is empty.
+        let net = l.world.server_drop_item(&mut l.server, b, radio).unwrap();
+        assert_eq!(say(&mut l), [Some(RADIO), Some(RADIO)]);
+        let before = l.world.inventory.pickups.bodies[&net].radio_battery;
+        l.world.drain_dropped_radios(60.);
+        let used = before - l.world.inventory.pickups.bodies[&net].radio_battery;
+        // A radio starts with the longer range.
+        assert!((used - 10.).abs() < 1e-3, "{used}");
+        l.world.inventory.pickups.bodies.get_mut(&net).unwrap().radio_battery = 0.5;
+        l.world.drain_dropped_radios(60.);
+        assert_eq!(say(&mut l), [None, None]);
     }
 
     #[test]

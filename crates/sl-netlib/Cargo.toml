@@ -9,8 +9,13 @@ description = "LiteNetLib (protocol 13, SCP:SL fork) wire-compatible UDP transpo
 tokio = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
-rand = { workspace = true }
 socket2 = { version = "0.5", features = ["all"] }
 
+[dev-dependencies]
+rand = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Networking_WinSock", "Win32_System_IO"] }
+windows-sys = { version = "0.59", features = ["Win32_Media", "Win32_Networking_WinSock", "Win32_System_IO"] }

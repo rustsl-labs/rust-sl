@@ -1,5 +1,4 @@
 //! FpcVisibilityController flags and the separate GetVisibleRole decision.
-use crate::HashMap;
 use super::{Motor, Role, Scp096State, World};
 use crate::layout;
 
@@ -32,15 +31,21 @@ pub struct VisibilityLinks {
 }
 impl World {
     pub fn visibility_links(&mut self, observer: u32, target: u32) -> &mut VisibilityLinks {
-        self.movement
-            .observers
-            .entry(observer)
-            .or_default()
-            .links
-            .entry(target)
-            .or_default()
+        self.movement.views.links(observer, target)
     }
 }
+
+/// How far one sees, squared: usually, and as far as the height allows on the surface.
+pub(super) const NORMAL: f32 = 1300.;
+pub(super) const SURFACE: f32 = 10000.;
+/// Whether somebody is near enough to be seen.
+#[inline(always)]
+pub(super) fn near(distance: f32, height: f32, surface: bool, normal: f32, far: f32) -> bool {
+    (distance < normal) | (surface & (distance < far) & (height < normal))
+}
+/// From how far on the role of an invisible human is not told.
+pub(super) const HIDE_FROM_SCP: f32 = 110.;
+pub(super) const HIDE_FROM_HUMAN: f32 = 50.;
 
 pub(super) struct Query {
     pub viewer: Role,
@@ -59,8 +64,7 @@ impl Query {
         viewer_stamina: f32,
         target: &Motor,
         links: VisibilityLinks,
-        id: u32,
-        seen: &mut HashMap<u32, f32>,
+        heard: &mut Option<f32>,
     ) -> bool {
         use Role::*;
         let Some(viewer) = viewer else { return true };
@@ -108,12 +112,11 @@ impl Query {
                 0.
             };
             let normal = if flamingo(self.target) {
-                10000.
+                SURFACE
             } else {
-                1300f32.max(audio)
+                NORMAL.max(audio)
             };
-            let in_range = self.distance < normal
-                || (self.surface && self.distance < 10000f32.max(audio) && self.height < normal);
+            let in_range = near(self.distance, self.height, self.surface, normal, SURFACE.max(audio));
             if target.modifiers.invisible || (!links.outline && !in_range) {
                 return false;
             }
@@ -135,10 +138,10 @@ impl Query {
         }
         range = range.max(links.sound_range) + viewer.speed() * h.ping_tolerance;
         if self.distance <= range * range {
-            seen.insert(id, self.now);
+            *heard = Some(self.now);
             true
         } else {
-            seen.get(&id).is_some_and(|t| self.now - t < h.sustain)
+            heard.is_some_and(|t| self.now - t < h.sustain)
         }
     }
     pub fn hide_role(&self, visible: bool, links: VisibilityLinks) -> bool {
@@ -147,7 +150,7 @@ impl Query {
         } else {
             self.distance
         };
-        let range = if super::scp(self.viewer) { 110f32 } else { 50. };
+        let range = if super::scp(self.viewer) { HIDE_FROM_SCP } else { HIDE_FROM_HUMAN };
         !visible
             && !self.gameplay
             && self.viewer != Role::Spectator
@@ -173,21 +176,21 @@ fn observer_controllers_and_role_exceptions() {
         last_human: false,
         now: 0.,
     };
-    let mut seen = HashMap::default();
+    let mut seen = Option::None;
     let mut links = VisibilityLinks::default();
     let mut human = motor(Scientist);
-    assert!(q.visible(Option::None, 1., &human, links, 1, &mut seen));
-    assert!(!q.visible(Some(&human), 1., &human, links, 1, &mut seen));
+    assert!(q.visible(Option::None, 1., &human, links, &mut seen));
+    assert!(!q.visible(Some(&human), 1., &human, links, &mut seen));
     assert!(q.hide_role(false, links));
     links.radio = true;
     assert!(!q.hide_role(false, links));
     q.surface = true;
-    assert!(q.visible(Some(&human), 1., &human, links, 1, &mut seen));
+    assert!(q.visible(Some(&human), 1., &human, links, &mut seen));
     q.height = 1600.;
-    assert!(!q.visible(Some(&human), 1., &human, links, 1, &mut seen));
+    assert!(!q.visible(Some(&human), 1., &human, links, &mut seen));
     q.viewer = Scp0492;
     q.target = Scp049;
-    assert!(q.visible(Some(&motor(Scp0492)), 1., &motor(Scp049), links, 1, &mut seen));
+    assert!(q.visible(Some(&motor(Scp0492)), 1., &motor(Scp049), links, &mut seen));
     q.viewer = Flamingo;
     q.target = AlphaFlamingo;
     q.distance = 20000.;
@@ -196,25 +199,24 @@ fn observer_controllers_and_role_exceptions() {
         1.,
         &motor(AlphaFlamingo),
         links,
-        1,
         &mut seen
     ));
     q.viewer = Scp096;
     q.target = Scientist;
     let mut rage = motor(Scp096);
     rage.modifiers.scp096 = Scp096State::Enraged;
-    assert!(!q.visible(Some(&rage), 1., &human, links, 1, &mut seen));
+    assert!(!q.visible(Some(&rage), 1., &human, links, &mut seen));
     links.rage_target = true;
-    assert!(q.visible(Some(&rage), 1., &human, links, 1, &mut seen));
+    assert!(q.visible(Some(&rage), 1., &human, links, &mut seen));
     q.viewer = Scp939;
     q.distance = 49.;
     let dog = motor(Scp939);
-    assert!(!q.visible(Some(&dog), 1., &human, links, 1, &mut seen));
+    assert!(!q.visible(Some(&dog), 1., &human, links, &mut seen));
     human.state = 3;
-    assert!(q.visible(Some(&dog), 1., &human, links, 1, &mut seen));
+    assert!(q.visible(Some(&dog), 1., &human, links, &mut seen));
     human.state = 2;
     q.now = 1.;
-    assert!(q.visible(Some(&dog), 1., &human, links, 1, &mut seen));
+    assert!(q.visible(Some(&dog), 1., &human, links, &mut seen));
     q.now = 2.;
-    assert!(!q.visible(Some(&dog), 1., &human, links, 1, &mut seen));
+    assert!(!q.visible(Some(&dog), 1., &human, links, &mut seen));
 }

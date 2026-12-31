@@ -220,13 +220,12 @@ impl World {
             .collect();
         nets.sort_unstable();
         for net in nets {
-            let impacts = self
-                .inventory
-                .pickups
-                .bodies
-                .get_mut(&net)
-                .map(|b| std::mem::take(&mut b.impacts))
-                .unwrap_or_default();
+            let bodies = &mut self.inventory.pickups.bodies;
+            let impacts = if bodies.get(&net).is_none_or(|b| b.impacts.is_empty()) {
+                Vec::new()
+            } else {
+                std::mem::take(&mut bodies.get_mut(&net).unwrap().impacts)
+            };
             for sqr in impacts {
                 if !self.inventory.throwables.projectiles.contains_key(&net) {
                     break;
@@ -368,7 +367,7 @@ impl World {
         kind: ItemType,
     ) {
         let mut w = NetworkWriter::with_capacity(10);
-        w.write_u16(message_id(EXPLOSION));
+        w.write_u16(const { message_id(EXPLOSION) });
         w.write_u8(kind as i32 as u8);
         self.layout
             .relative(position.into(), 0.)

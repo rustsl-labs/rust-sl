@@ -59,7 +59,7 @@ impl World {
     /// Scp1576SpectatorWarningHandler.SendMessage to every SpectatorRole.
     fn send_scp1576_warning(&self, srv: &mut Server, stop: bool) {
         let mut w = NetworkWriter::with_capacity(3);
-        w.write_u16(message_id(WARNING));
+        w.write_u16(const { message_id(WARNING) });
         w.write_bool(stop);
         for (&id, session) in &self.sessions {
             if self.current_role(id).is_some_and(|r| matches!(r.role, RoleTypeId::Spectator | RoleTypeId::Overwatch)) {

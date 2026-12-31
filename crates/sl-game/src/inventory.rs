@@ -138,6 +138,11 @@ impl Template {
     }
 }
 
+pub(crate) fn prepare() {
+    template(ItemType::None);
+    keycards::prepare();
+    pickups::shapes::prepare();
+}
 pub(crate) fn template(item: ItemType) -> Option<&'static Template> {
     static DATA: OnceLock<HashMap<i32, Template>> = OnceLock::new();
     DATA.get_or_init(|| serde_json::from_str(include_str!("../../../data/items.json")).unwrap())
@@ -422,12 +427,16 @@ impl World {
         if !payload.is_empty() || self.uptime - *last < COIN_RATE_LIMIT {
             return;
         }
-        *last = self.uptime;
+        let before = std::mem::replace(last, self.uptime);
         let (player, item) = (Player(id), api::Item(serial.into()));
         let tails = crate::unity_random::stream().value() >= 0.5;
-        let Some(asked) = ask!(self, srv, PlayerFlippingCoin { player, item, tails }) else { return };
+        let Some(asked) = ask!(self, srv, PlayerFlippingCoin { player, item, tails }) else {
+            // It did not fly, so it can right away.
+            self.inventory.coin_last_use.entry(serial).and_modify(|last| *last = before);
+            return;
+        };
         let mut w = NetworkWriter::with_capacity(7);
-        w.write_u16(sl_mirror::message_id(AUTOSYNC));
+        w.write_u16(const { sl_mirror::message_id(AUTOSYNC) });
         w.write_u16(serial);
         w.write_u8(kind);
         w.write_u8(1);

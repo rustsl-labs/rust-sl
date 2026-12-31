@@ -177,9 +177,7 @@ impl World {
     /// PermCommand.
     fn permission_list(&self, n: Option<u32>) -> String {
         let session = n.map(|id| &self.sessions[&id]);
-        let group = session.and_then(|s| {
-            self.permissions.effective_group(s.user.as_deref()?, s.group_override.as_deref())
-        });
+        let group = session.and_then(|s| s.group.as_ref()).map(|(_, g)| g);
         let power = match session {
             None => self.sender_kick_power(None),
             Some(s) if s.global_kick => u8::MAX,

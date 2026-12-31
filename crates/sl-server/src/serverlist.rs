@@ -411,7 +411,8 @@ impl ServerList {
     /// `EnterCommand` for a line that starts with `!`.
     pub fn command(self: &Arc<Self>, line: &str) -> &'static str {
         let (name, args) = line.split_once(' ').unwrap_or((line, ""));
-        let name = name[1..].to_lowercase();
+        // It becomes a part of the address.
+        let name: String = name.chars().skip(1).filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')).collect::<String>().to_lowercase();
         if name.starts_with("verify") && self.snapshot.lock().contact_email.is_empty() {
             return "You have to set the contact email address (\"contact_email\" key in the gameplay config) before running this command!";
         }

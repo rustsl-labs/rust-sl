@@ -525,10 +525,7 @@ impl World {
                         failures += 1;
                         continue;
                     }
-                    srv.kick(
-                        self.sessions[&id].conn,
-                        &format!("You have been kicked. Reason: {reason}"),
-                    );
+                    self.kick_player(srv, n, id, &reason);
                 }
                 if failures > 0 {
                     return Err(format!("Failed to execute the command! Failures: {failures}\nLast error log:\nInsufficient kick power."));
@@ -696,8 +693,7 @@ impl World {
         };
         let Some(session) = self.sessions.get_mut(&id) else { return };
         session.group_override = Some(group.clone().unwrap_or_else(|| "-1".into()));
-        self.refresh_local(srv, id, false);
-        tell!(self, srv, PlayerChangedGroup { player, group });
+        self.renew_group(srv, id, false, true);
     }
     /// VoiceChatMutes.IssueLocalMute and RevokeLocalMute.
     pub(crate) fn set_mute(

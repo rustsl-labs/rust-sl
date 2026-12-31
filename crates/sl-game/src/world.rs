@@ -45,6 +45,80 @@ impl Component {
     }
 }
 
+/// The components of every object. Net ids go up by one with each object, so they are the places in a list. It begins with
+/// the first object of the round, for the ids go on from round to round.
+#[derive(Default)]
+struct Entities {
+    first: u32,
+    of: Vec<Vec<Component>>,
+    /// Objects with a dirty component. Those without anymore leave at the next `EntityStore::changed`.
+    changed: Vec<u32>,
+    /// A bit for each net id in `changed`.
+    listed: Vec<u64>,
+}
+impl Entities {
+    #[inline]
+    fn get(&self, n: u32) -> Option<&[Component]> {
+        self.of.get(self.place(n)).map(Vec::as_slice)
+    }
+    /// An id from before the round gets a place that no list has.
+    #[inline]
+    fn place(&self, n: u32) -> usize {
+        n.wrapping_sub(self.first) as usize
+    }
+    #[inline]
+    fn component(&mut self, n: u32, c: usize) -> Option<&mut Component> {
+        let i = self.place(n);
+        self.of.get_mut(i)?.get_mut(c)
+    }
+    fn insert(&mut self, n: u32, components: Vec<Component>) {
+        if self.of.is_empty() {
+            self.first = n;
+        } else if n < self.first {
+            // Reserved before the round by a plugin.
+            let more = (self.first - n).div_ceil(64) * 64;
+            let more = more.min(self.first);
+            self.of.splice(0..0, (0..more).map(|_| Vec::new()));
+            self.first -= more;
+            self.listed = vec![0; self.of.len().div_ceil(64)];
+            for i in 0..self.changed.len() {
+                let i = self.place(self.changed[i]);
+                self.listed[i / 64] |= 1 << (i % 64);
+            }
+        }
+        let i = self.place(n);
+        if i >= self.of.len() {
+            self.of.resize_with((i + 1).next_power_of_two(), Vec::new);
+            self.listed.resize(self.of.len().div_ceil(64), 0);
+        }
+        self.of[i] = components;
+    }
+    fn remove(&mut self, n: u32) -> Vec<Component> {
+        let i = self.place(n);
+        self.of.get_mut(i).map(std::mem::take).unwrap_or_default()
+    }
+    fn list(&mut self, n: u32) {
+        let i = self.place(n);
+        let (word, bit) = (i / 64, 1 << (i % 64));
+        if self.listed[word] & bit == 0 {
+            self.listed[word] |= bit;
+            self.changed.push(n);
+        }
+    }
+    fn changed(&mut self) -> &[u32] {
+        let Self { first, of, changed, listed } = self;
+        changed.retain(|&n| {
+            let i = (n - *first) as usize;
+            let dirty = of[i].iter().any(|c| c.dirty != 0);
+            if !dirty {
+                listed[i / 64] &= !(1 << (i % 64));
+            }
+            dirty
+        });
+        changed
+    }
+}
+
 /// ReferenceHub.Awake allocates an ID independently of Mirror's netId.
 #[derive(Default)]
 struct PlayerIds {
@@ -89,6 +163,7 @@ pub struct World {
     /// Identity and component of the ServerConfigSynchronizer.
     pub(crate) config_sync: Option<(u32, usize)>,
     pub(crate) permissions: crate::permissions::Permissions,
+    pub(crate) guesses: crate::join::Guesses,
     pub(crate) auth: Auth,
     pub(crate) defined_settings: HashMap<(u8, i32), usize>,
     pub(crate) pending_settings: HashMap<sl_core::ConnId, crate::incoming::Settings>,
@@ -105,6 +180,8 @@ pub struct World {
     pub(crate) deaths: crate::death::Deaths,
     pub(crate) intercom: crate::voice::Intercom,
     pub(crate) landlines: crate::landline::Landlines,
+    /// The radios the last packet sounds from.
+    pub(crate) radio_sounds: Vec<[f32; 3]>,
     pub(crate) audio_logs: Vec<crate::audio_log::AudioLog>,
     pub(crate) snowpiles: Vec<crate::snowpile::Snowpile>,
     pub(crate) mouse: Option<crate::mouse::Mouse>,
@@ -146,7 +223,7 @@ pub struct World {
     pub(crate) friendly_fire: crate::friendly_fire::FriendlyFire,
     pub(crate) plugins: crate::plugins::Plugins,
     ids: PlayerIds,
-    entities: HashMap<u32, Vec<Component>>,
+    entities: Entities,
 }
 impl World {
     pub fn new(
@@ -170,6 +247,7 @@ impl World {
             new_players: Vec::new(),
             title_in: 0.,
             permissions: crate::permissions::Permissions::load(&Default::default()),
+            guesses: Default::default(),
             auth: Auth {
                 config,
                 preauth,
@@ -190,6 +268,7 @@ impl World {
             inventory: Default::default(),
             intercom: Default::default(),
             landlines: Default::default(),
+            radio_sounds: Vec::new(),
             audio_logs: Vec::new(),
             snowpiles: Vec::new(),
             mouse: None,
@@ -227,7 +306,7 @@ impl World {
             plugins: Default::default(),
             movement: Default::default(),
             ids: PlayerIds::default(),
-            entities: HashMap::default(),
+            entities: Entities::default(),
         }
     }
     pub fn with_ticket_path(mut self, path: std::path::PathBuf) -> Self {
@@ -316,6 +395,7 @@ impl World {
         self.holiday = old.holiday;
         self.scene_config = old.scene_config;
         self.permissions = old.permissions;
+        self.guesses = old.guesses;
         self.auth = old.auth;
         self.defined_settings = old.defined_settings;
         self.pending_settings = old.pending_settings;
@@ -326,10 +406,13 @@ impl World {
         self.plugins = old.plugins.carry();
     }
     pub(crate) fn get<T: Behaviour>(&self, n: u32, index: usize) -> Option<&T> {
-        let component = self.entities.get(&n)?.get(index)?;
+        let component = self.entities.get(n)?.get(index)?;
         (&*component.behaviour as &dyn Any).downcast_ref()
     }
     pub(crate) fn edit<T: Behaviour>(&mut self, n: u32, index: usize, bits: u64) -> &mut T {
+        if bits != 0 {
+            self.entities.list(n);
+        }
         let b = self.component(n, index).expect("spawned component");
         b.dirty |= bits;
         (&mut *b.behaviour as &mut dyn Any)
@@ -337,10 +420,7 @@ impl World {
             .expect("prefab type")
     }
     pub(crate) fn component(&mut self, n: u32, c: usize) -> Result<&mut Component> {
-        self.entities
-            .get_mut(&n)
-            .and_then(|v| v.get_mut(c))
-            .ok_or(Error::Invalid("missing behaviour"))
+        self.entities.component(n, c).ok_or(Error::Invalid("missing behaviour"))
     }
 }
 impl EntityStore for World {
@@ -376,11 +456,12 @@ impl EntityStore for World {
             }
         }
     }
+    fn changed(&mut self, ids: &mut Vec<u32>) -> bool {
+        ids.extend_from_slice(self.entities.changed());
+        true
+    }
     fn has_changes(&self, n: u32, c: usize) -> bool {
-        self.entities
-            .get(&n)
-            .and_then(|v| v.get(c))
-            .is_some_and(|b| b.dirty != 0)
+        self.entities.get(n).and_then(|v| v.get(c)).is_some_and(|b| b.dirty != 0)
     }
     fn serialize(&mut self, n: u32, c: usize, w: &mut NetworkWriter, initial: bool) -> Result<()> {
         self.component(n, c)?
@@ -409,6 +490,7 @@ impl EntityStore for World {
     fn mark_dirty(&mut self, n: u32, c: usize) {
         if let Ok(b) = self.component(n, c) {
             b.dirty = u64::MAX;
+            self.entities.list(n);
         }
     }
     fn on_destroyed(&mut self, n: u32) {
@@ -458,7 +540,7 @@ impl EntityStore for World {
         self.inventory.users.remove(&n);
         self.inventory.pickups.bodies.remove(&n);
         self.ids.release(n);
-        self.entities.remove(&n);
+        self.entities.remove(n);
     }
 }
 #[test]
@@ -470,4 +552,45 @@ fn player_ids_keep_a_queue_of_recent_disconnects() {
     }
     assert_eq!(ids.allocate(26), 1);
     assert_eq!(ids.allocate(27), 17);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Nothing;
+    impl Behaviour for Nothing {}
+
+    #[test]
+    fn a_round_costs_the_same_after_weeks() {
+        let one = || vec![Component::new(Nothing)];
+        let mut e = Entities::default();
+        // The first object of a round after three billion others.
+        const START: u32 = 3_000_000_000;
+        (0..500).for_each(|i| e.insert(START + i, one()));
+        assert_eq!(e.of.len(), 512);
+        assert!(e.get(START).is_some_and(|c| c.len() == 1) && e.get(START + 499).is_some_and(|c| c.len() == 1));
+        assert!(e.get(START - 1).is_none() && e.get(0).is_none() && e.get(u32::MAX).is_none());
+        assert!(e.component(5, 0).is_none() && e.component(START + 7, 1).is_none());
+        e.remove(3);
+        for n in [START + 499, START, START + 64] {
+            e.component(n, 0).unwrap().dirty = 1;
+            e.list(n);
+            e.list(n);
+        }
+        assert_eq!(e.changed(), [START + 499, START, START + 64]);
+        // A plugin took an id before the round and uses it now.
+        e.insert(START - 70, one());
+        e.component(START - 70, 0).unwrap().dirty = 1;
+        [START - 70, START + 64, START].into_iter().for_each(|n| e.list(n));
+        assert_eq!(e.changed(), [START + 499, START, START + 64, START - 70]);
+        assert!(e.get(START - 70).is_some_and(|c| c.len() == 1) && e.get(START - 69).is_some_and(<[_]>::is_empty));
+        assert!(e.get(START + 499).is_some_and(|c| c.len() == 1));
+        e.component(START, 0).unwrap().dirty = 0;
+        e.remove(START + 64);
+        assert_eq!(e.changed(), [START + 499, START - 70]);
+        e.component(START, 0).unwrap().dirty = 2;
+        e.list(START);
+        assert_eq!(e.changed(), [START + 499, START - 70, START]);
+    }
 }

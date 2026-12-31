@@ -88,6 +88,9 @@ struct Data {
     toys: HashMap<u32, Prefab>,
     meshes: HashMap<i32, Mesh>,
 }
+pub(crate) fn prepare() {
+    data();
+}
 fn data() -> &'static Data {
     static DATA: OnceLock<Data> = OnceLock::new();
     DATA.get_or_init(|| serde_json::from_str(include_str!("../../../data/toys.json")).unwrap())
@@ -505,8 +508,10 @@ impl World {
                 live.handles = handles;
             }
         }
-        if let Kind::Camera { id, label, .. } = &new.kind {
-            self.layout.change_camera(*id, new.position, label);
+        match &new.kind {
+            Kind::Camera { id, label, .. } => self.layout.change_camera(*id, new.position, label),
+            Kind::Waypoint { id, priority, bounds, .. } => self.layout.change_toy_waypoint(*id, pose, *bounds, *priority),
+            _ => {}
         }
         if let Some(identity) = srv.identity_mut(net) {
             (identity.position, identity.rotation, identity.scale) = (new.position, new.rotation, new.scale);

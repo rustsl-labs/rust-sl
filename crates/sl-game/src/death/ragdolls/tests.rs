@@ -23,6 +23,7 @@ fn silent() -> DamageHandler {
 async fn body(role: Role, height: f32, handler: DamageHandler) -> (Lobby, u32, Vector) {
     let mut l = Lobby::new(2, Default::default()).await;
     let a = l.players[0];
+    l.world.holiday = crate::Holiday::Christmas;
     l.set_role(a, role);
     let [x, y, z] = l.world.layout.absolute(32, [0.; 3]).unwrap();
     let scene = &mut l.world.layout.scene;

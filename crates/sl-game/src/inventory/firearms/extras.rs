@@ -23,7 +23,7 @@ const RESERVE_AMMO: &str = "InventorySystem.Items.Firearms.Ammo.ReserveAmmoSync+
 /// ReserveAmmoSync.ReserveAmmoMessage.
 fn reserve_message(owner: i32, ammo: ItemType, amount: u16) -> NetworkWriter {
     let mut w = NetworkWriter::new();
-    w.write_u16(message_id(RESERVE_AMMO));
+    w.write_u16(const { message_id(RESERVE_AMMO) });
     w.write_i8(ammo as i8);
     w.write_u8(amount.min(255) as u8);
     crate::state::PlayerId(owner).write_to(&mut w).unwrap();

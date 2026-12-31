@@ -85,6 +85,10 @@ pub enum LogOutput {
 
 /// `now`, in local time where the platform tells the offset.
 pub(crate) fn now() -> OffsetDateTime {
+    #[cfg(test)]
+    if crate::chance::SEEDED.with_borrow(|rng| rng.is_some()) {
+        return crate::chance::utc();
+    }
     OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc())
 }
 /// TimeBehaviour.Rfc3339Time.

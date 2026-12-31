@@ -88,6 +88,7 @@ impl World {
         self.refresh_protection();
         self.warhead_config_reloaded();
         self.permissions = Permissions::shared(roles, sharing, groups, members);
+        self.reload_scene_config(roles);
         for id in self.hub_ids() {
             let Some(s) = self.sessions.get_mut(&id) else {
                 continue;

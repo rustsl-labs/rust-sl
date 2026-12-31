@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 /// SubtitleMessageExtensions.WriteSubtitleMessage for a single part.
 pub(crate) fn subtitle(kind: u8, argument: Option<&str>) -> NetworkWriter {
     let mut w = NetworkWriter::new();
-    w.write_u16(sl_mirror::message_id("Subtitles.SubtitleMessage"));
+    w.write_u16(const { sl_mirror::message_id("Subtitles.SubtitleMessage") });
     w.write_u8(1);
     w.write_bool(argument.is_some());
     if let Some(arg) = argument {
@@ -328,7 +328,7 @@ impl Lobby {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Ammo(u8, u16);
 impl WireWrite for Ammo {
     fn write_to(&self, w: &mut NetworkWriter) -> Result<()> {
@@ -337,7 +337,7 @@ impl WireWrite for Ammo {
         Ok(())
     }
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Template(i32, String, String);
 impl Template {
     fn parse(value: String) -> Option<Self> {
@@ -369,12 +369,20 @@ pub(crate) struct SyncConfig {
     pub(crate) mode: String,
     pub(crate) url: String,
     pub(crate) token: String,
+    /// The lists that are other ones since the last changes went out.
+    anew: u64,
 }
+/// Says that lists changed, in a place no field has.
+const LISTS: u64 = 1 << 63;
 impl SyncConfig {
-    /// The SyncVars, keeping the synchronized lists.
-    pub(crate) fn copy_vars(&mut self, other: &Self) {
-        self.flags = other.flags;
-        self.name.clone_from(&other.name);
+    /// Takes the values of another one, and says which are new.
+    pub(crate) fn renew(&mut self, next: &Self) -> u64 {
+        let lists = [self.categories != next.categories, self.ammo != next.ammo, self.templates != next.templates];
+        let fields = [self.flags != next.flags, self.name != next.name, self.templates.is_empty() != next.templates.is_empty(), self.mode != next.mode, self.url != next.url];
+        let bits = |all: &[bool]| all.iter().enumerate().map(|(i, &on)| u64::from(on) << i).sum::<u64>();
+        let anew = self.anew | bits(&lists);
+        *self = Self { anew, ..next.clone() };
+        bits(&fields) | if anew == 0 { 0 } else { LISTS }
     }
     pub(crate) fn achievements_enabled(&self) -> bool {
         self.flags & 2 == 0
@@ -390,6 +398,7 @@ impl SyncConfig {
             Vec::new()
         };
         Self {
+            anew: 0,
             categories: game.category_limits,
             ammo: [29, 22, 28, 27, 19]
                 .into_iter()
@@ -410,14 +419,28 @@ impl SyncConfig {
 }
 impl Behaviour for SyncConfig {
     fn serialize_objects(&self, w: &mut NetworkWriter, initial: bool) -> Result<()> {
-        sync::write_sync_objects(w, initial, 3, 0, |i, w| match i {
-            0 => sync::write_snapshot(w, &self.categories, 0),
-            1 => sync::write_snapshot(w, &self.ammo, 0),
-            _ => sync::write_snapshot(w, &self.templates, 0),
+        /// All of a list, or that it was emptied and filled again. Whoever gets all of it now skips the changes that follow.
+        fn list<T: WireWrite + Clone>(w: &mut NetworkWriter, initial: bool, anew: bool, items: &[T]) -> Result<()> {
+            if initial {
+                return sync::write_snapshot(w, items, if anew { items.len() as u32 + 1 } else { 0 });
+            }
+            let adds = items.iter().cloned().map(sync::ListOp::Add);
+            sync::write_delta(w, &std::iter::once(sync::ListOp::Clear).chain(adds).collect::<Vec<_>>())
+        }
+        sync::write_sync_objects(w, initial, 3, self.anew, |i, w| {
+            let anew = self.anew & 1 << i != 0;
+            match i {
+                0 => list(w, initial, anew, &self.categories),
+                1 => list(w, initial, anew, &self.ammo),
+                _ => list(w, initial, anew, &self.templates),
+            }
         })
     }
+    fn clear(&mut self) {
+        self.anew = 0;
+    }
     fn serialize(&self, w: &mut NetworkWriter, initial: bool, dirty: u64) -> Result<()> {
-        sync::write_sync_vars(w, initial, 31, dirty, |i, w| match i {
+        sync::write_sync_vars(w, initial, 31, dirty & !LISTS, |i, w| match i {
             0 => self.flags.write_to(w),
             1 => w.write_string(Some(&self.name)),
             2 => (!self.templates.is_empty()).write_to(w),

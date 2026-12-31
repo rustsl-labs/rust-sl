@@ -42,7 +42,7 @@ impl World {
         extra: impl FnOnce(&mut NetworkWriter),
     ) {
         let mut w = NetworkWriter::new();
-        w.write_u16(message_id(MESSAGE));
+        w.write_u16(const { message_id(MESSAGE) });
         w.write_i32(index);
         w.write_f32(influence);
         w.write_f32(seconds);

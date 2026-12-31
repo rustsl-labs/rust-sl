@@ -35,6 +35,7 @@ windows-registry = "0.5"
 
 [dev-dependencies]
 sl-core = { path = "../sl-core", features = ["test-support"] }
+sl-physics = { path = "../sl-physics", features = ["literal"] }
 allocation-counter = "0.8"
 sl-netlib = { path = "../sl-netlib" }
 tokio.workspace = true

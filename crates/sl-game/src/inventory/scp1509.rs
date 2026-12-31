@@ -316,7 +316,7 @@ impl World {
                 b.triggered = false;
                 self.scp1509_attack(srv, id, serial, &mut reader);
             }
-            msg::INSPECT if allow_inspect => self.scp1509_rpc(srv, serial, header, &[]),
+            msg::INSPECT if allow_inspect && self.may_inspect(srv, id, serial) => self.scp1509_rpc(srv, serial, header, &[]),
             _ => {}
         }
     }

@@ -619,8 +619,21 @@ mod tests {
         assert!((at(&l, a) - at(&l, b)).norm() < 5.);
         gift(&mut l, a, "speed");
         assert_eq!(l.world.effect(a, MOVEMENT_BOOST), 30);
+        l.world.set_hume(&mut l.server, a, 1.);
+        // Hurt before the clock of the test began.
+        l.world.stats_mut(a).hume_next_regen = -1.;
         gift(&mut l, a, "humeshield");
         assert_eq!(l.world.effect(a, ANOMALOUS_REGENERATION), 1);
+        l.world.update_item_effects(&mut l.server, 0.);
+        let shield = |l: &Lobby| (l.world.stats(a).unwrap().cur(StatId::HumeShield), l.world.role_shield(&l.server, a).unwrap());
+        let (cur, (max, regen)) = shield(&l);
+        assert!(cur == max && max > 1. && regen > 0.);
+        // It comes back while somebody shoots.
+        l.world.deal_damage(&mut l.server, a, crate::damage::DamageHandler::custom_reason("test", 5.));
+        assert!(shield(&l).0 < max && shield(&l).1 .1 > 0.);
+        l.world.server_set_effect(a, ANOMALOUS_REGENERATION, 0);
+        l.world.deal_damage(&mut l.server, a, crate::damage::DamageHandler::custom_reason("test", 5.));
+        assert_eq!(shield(&l).1 .1, 0.);
         assert!(!l.world.can_be_granted(&l.server, a, Gift::SpeedBoost));
         assert_eq!(gift(&mut l, a, "targetfinder").1, NULL_REFERENCE);
     }

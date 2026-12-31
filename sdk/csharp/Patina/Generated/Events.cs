@@ -95,7 +95,7 @@ public static partial class Events
     public static event Action<Patina.PlayerDied> PlayerDied { add => On(value); remove => Off(value); }
     public static event Action<Patina.RagdollSpawning> RagdollSpawning { add => On(value); remove => Off(value); }
     public static event Action<Patina.RagdollSpawned> RagdollSpawned { add => On(value); remove => Off(value); }
-    /// <summary>Change <c>Role</c>. If this is cancelled it comes again in every frame the player stays there.</summary>
+    /// <summary>Change <c>Role</c>, or <c>Scenario</c>, which is what the player reads about it. With <c>null</c> nobody escapes. If this is cancelled it comes again in every frame the player stays there.</summary>
     public static event Action<Patina.PlayerEscaping> PlayerEscaping { add => On(value); remove => Off(value); }
     public static event Action<Patina.PlayerEscaped> PlayerEscaped { add => On(value); remove => Off(value); }
     public static event Action<Patina.PlayerCuffing> PlayerCuffing { add => On(value); remove => Off(value); }
@@ -1590,13 +1590,13 @@ public sealed partial class RagdollSpawned : Event, IEvent<RagdollSpawned>
     }
 }
 
-/// <summary>Change <c>Role</c>. If this is cancelled it comes again in every frame the player stays there.</summary>
+/// <summary>Change <c>Role</c>, or <c>Scenario</c>, which is what the player reads about it. With <c>null</c> nobody escapes. If this is cancelled it comes again in every frame the player stays there.</summary>
 public sealed partial class PlayerEscaping : CancellableEvent, IEvent<PlayerEscaping>
 {
     public Player Player { get; internal init; } = null!;
     public RoleTypeId Old { get; internal init; }
     public RoleTypeId Role { get; set; }
-    public EscapeScenario Scenario { get; internal init; }
+    public EscapeScenario Scenario { get; set; }
     internal PlayerEscaping() { }
     static uint IEvent<PlayerEscaping>.Number => 0xe57cb21a;
     static bool IEvent<PlayerEscaping>.CanChange => true;

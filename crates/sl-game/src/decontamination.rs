@@ -78,7 +78,7 @@ impl Controller {
     }
     pub(crate) fn elapsed_message(&self) -> NetworkWriter {
         let mut w = NetworkWriter::new();
-        w.write_u16(message_id(ELAPSED));
+        w.write_u16(const { message_id(ELAPSED) });
         w.write_f32(self.elapsed);
         w
     }
@@ -100,7 +100,7 @@ impl World {
         tell!(self, srv, DecontaminationAnnounced { phase: i as u32 });
         let last = i == PHASES.len() - 1;
         let mut w = NetworkWriter::new();
-        w.write_u16(message_id(ANNOUNCEMENT));
+        w.write_u16(const { message_id(ANNOUNCEMENT) });
         w.write_i32(i as i32);
         self.send_authenticated(srv, &w);
         if let Some((kind, arg)) = PHASES[i].subtitle {

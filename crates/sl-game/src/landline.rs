@@ -65,7 +65,7 @@ impl PhoneView {
 }
 impl Behaviour for PhoneView {
     fn serialize(&self, w: &mut NetworkWriter, initial: bool, dirty: u64) -> sl_mirror::Result<()> {
-        sl_mirror::sync::write_sync_vars(w, initial, 2, dirty, |i, w| {
+        sl_mirror::sync::write_sync_vars(w, initial, 3, dirty, |i, w| {
             if i == 0 {
                 w.write_i32(self.state);
                 Ok(())
@@ -148,6 +148,10 @@ impl Landlines {
     }
     pub(crate) fn position(&self, phone: usize) -> Vec3 {
         self.phones[phone].position
+    }
+    /// Nobody is `connected`.
+    pub(crate) fn idle(&self) -> bool {
+        self.users.len() < 2
     }
     /// LandlineCallManager.GetConnectionBetweenPlayers.
     pub(crate) fn connected(&self, a: u32, b: u32) -> bool {
@@ -276,7 +280,7 @@ impl World {
             return;
         };
         let mut w = NetworkWriter::new();
-        w.write_u16(message_id(SYNC));
+        w.write_u16(const { message_id(SYNC) });
         crate::state::PlayerId(player).write_to(&mut w).unwrap();
         w.write_i8(code);
         for s in self.sessions.values() {
@@ -456,6 +460,20 @@ mod tests {
                 l.world.set_phone_state(p, state::IDLE, 0.);
             }
         }
+    }
+
+    #[test]
+    fn clients_get_the_state_and_the_name() {
+        let mut view = PhoneView::new("LCZ".into());
+        view.state = state::RINGING;
+        let written = |initial, dirty| {
+            let mut w = NetworkWriter::new();
+            view.serialize(&mut w, initial, dirty).unwrap();
+            w.as_slice().to_vec()
+        };
+        let state = state::RINGING.to_le_bytes();
+        assert_eq!(written(true, 0), [&state[..], &[4, 0], b"LCZ"].concat());
+        assert_eq!(written(false, 1), [&1u64.to_le_bytes()[..], &state].concat());
     }
 
     #[tokio::test]

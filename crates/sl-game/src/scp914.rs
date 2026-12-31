@@ -212,11 +212,13 @@ impl World {
         }
         match collider {
             CHANGE_MODE => {
-                c.remaining = c.data.cooldown;
                 let (player, old) = (Player(player), self.knob());
                 let knob = KnobSetting::from_index(old as usize + 1).unwrap_or(KnobSetting::Rough);
                 let asked = ask!(self, srv, Scp914KnobChanging { player, old, knob });
                 if let Some(knob) = asked.map(|e| e.knob) {
+                    if let Some(c) = &mut self.scp914 {
+                        c.remaining = c.data.cooldown;
+                    }
                     self.set_knob(srv, knob);
                     tell!(self, srv, Scp914KnobChanged { player, old, knob });
                 }

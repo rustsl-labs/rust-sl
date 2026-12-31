@@ -17,7 +17,7 @@ pub(crate) struct Lights {
 
 fn message(serial: u16, on: bool) -> NetworkWriter {
     let mut w = NetworkWriter::with_capacity(5);
-    w.write_u16(message_id(MESSAGE));
+    w.write_u16(const { message_id(MESSAGE) });
     w.write_u16(serial);
     w.write_bool(on);
     w

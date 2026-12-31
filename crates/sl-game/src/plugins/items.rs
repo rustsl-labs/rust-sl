@@ -63,7 +63,11 @@ impl ItemHost for Access<'_> {
         self.world.firearm_rounds(item.0 as u16).map_or(0, |r| r.0)
     }
     fn set_magazine(&mut self, item: Item, rounds: u16) {
-        if let Some((_, kind)) = self.stored(item) {
+        let lying = || {
+            let bodies = &self.world.inventory.pickups.bodies;
+            bodies.keys().filter_map(|net| self.world.pickup(*net)).find(|p| u32::from(p.info.serial) == item.0).map(|p| p.info.kind)
+        };
+        if let Some(kind) = self.stored(item).map(|s| s.1).or_else(lying) {
             self.world.set_firearm_rounds(self.srv, item.0 as u16, kind, rounds);
         }
     }

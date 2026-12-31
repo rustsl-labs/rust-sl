@@ -29,14 +29,14 @@ impl Appearance {
 
 fn emotion(w: &mut NetworkWriter, id: u32, preset: u8) {
     w.reset();
-    w.write_u16(message_id(EMOTION));
+    w.write_u16(const { message_id(EMOTION) });
     w.write_u32(id);
     w.write_u8(preset);
 }
 
 fn wearable(w: &mut NetworkWriter, id: u32, flags: u8, payload: &[u8]) {
     w.reset();
-    w.write_u16(message_id(WEARABLE));
+    w.write_u16(const { message_id(WEARABLE) });
     w.write_u32(id);
     w.write_u8(flags);
     w.write_u8(payload.len() as u8);

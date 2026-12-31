@@ -16,6 +16,8 @@ const STOP_RPC: &str =
 const BONK_RPC: &str = "System.Void InventorySystem.Items.ThrowableProjectiles.SnowballProjectile::RpcBonk()";
 /// Physics.gravity.y.
 const GRAVITY: f32 = -9.81;
+/// The longest flight to plan, in seconds.
+const MOST_FLIGHT: f32 = 60.;
 /// 1 / TrajectoryPhysics.UpdateFrequency.
 const STEP: f32 = 0.1;
 /// TrajectoryPhysics.InaccuracyCompensation.
@@ -94,7 +96,8 @@ impl World {
             duration += STEP;
             let (point, inside) = compress(self, position);
             let near = settings.radius + INACCURACY;
-            if hit.is_some() || !inside || self.layout.scene.overlap(position.into(), near, ATTACK as u32) {
+            let lost = duration.partial_cmp(&MOST_FLIGHT) != Some(std::cmp::Ordering::Less);
+            if hit.is_some() || !inside || lost || self.layout.scene.overlap(position.into(), near, ATTACK as u32) {
                 break point;
             }
         };

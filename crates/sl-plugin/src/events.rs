@@ -205,7 +205,8 @@ events! {
     after PlayerDied { player: Player, attacker: Option<Player>, damage: Damage, old: RoleTypeId, position: Vec3 }
     cancel RagdollSpawning { player: Player, role: RoleTypeId, damage: Damage }
     after RagdollSpawned { player: Player, ragdoll: Ragdoll, damage: Damage }
-    /// Change `role`. If this is cancelled it comes again in every frame the player stays there.
+    /// Change `role`, or `scenario`, which is what the player reads about it. With `None` nobody escapes. If this is cancelled it comes again
+    /// in every frame the player stays there.
     cancel PlayerEscaping { player: Player, old: RoleTypeId, role: RoleTypeId, scenario: EscapeScenario }
     after PlayerEscaped { player: Player, old: RoleTypeId, role: RoleTypeId, scenario: EscapeScenario }
     cancel PlayerCuffing { player: Player, target: Player }

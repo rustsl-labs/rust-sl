@@ -279,7 +279,7 @@ impl World {
             return;
         };
         // HitboxIdentity.IsEnemy(939, owner).
-        if !is_enemy(Team::Scps, team) {
+        if !is_enemy(Team::Scps, team) || self.movement.dogs.is_empty() {
             return;
         }
         let invisible = self.effect(owner, INVISIBLE) != 0;
@@ -307,25 +307,24 @@ impl World {
         }
     }
 
+    /// Whom SurfaceRippleTrigger can show, with their positions. They are the same for every SCP-939.
+    pub(super) fn surface_enemies(&self, srv: &Server, ids: &[u32]) -> Vec<(u32, [f32; 3])> {
+        let enemy = |hub: u32| {
+            let role = self.current_role(hub)?.role;
+            let position = srv.identity(hub)?.position;
+            let shown = self.layout.surface(position)
+                && is_enemy(Team::Scps, role.team())
+                && self.movement.active(hub)
+                && self.effect(hub, INVISIBLE) == 0;
+            shown.then_some((hub, position))
+        };
+        ids.iter().filter_map(|&hub| enemy(hub)).collect()
+    }
+
     /// SurfaceRippleTrigger.LateUpdate on the server.
-    pub(super) fn tick_surface_ripples(&mut self, srv: &mut Server, dog: u32, ids: &[u32]) {
+    pub(super) fn tick_surface_ripples(&mut self, srv: &mut Server, dog: u32, enemies: &[(u32, [f32; 3])]) {
         let now = self.ripple_clock();
-        for &hub in ids {
-            let Some(role) = self.current_role(hub).map(|r| r.role) else {
-                continue;
-            };
-            if !is_enemy(Team::Scps, role.team())
-                || !self.movement.active(hub)
-                || self.effect(hub, INVISIBLE) != 0
-            {
-                continue;
-            }
-            let Some(pos) = srv.identity(hub).map(|i| i.position) else {
-                continue;
-            };
-            if !self.layout.surface(pos) {
-                continue;
-            }
+        for &(hub, pos) in enemies {
             let Some(d) = self.movement.dogs.get_mut(&dog) else {
                 return;
             };
@@ -398,6 +397,9 @@ impl World {
     /// PickupRippleTrigger.OnCollided for every CollisionDetectionPickup
     /// contact of the last physics steps.
     pub(crate) fn update_pickup_ripples(&mut self, srv: &mut Server) {
+        if self.pickups_rest() {
+            return;
+        }
         if self.movement.dogs.is_empty() {
             for body in self.inventory.pickups.bodies.values_mut() {
                 body.contacts.clear();
@@ -524,10 +526,12 @@ mod tests {
         l.world.override_position(&mut l.server, human, surface);
         l.drain();
         let ids = l.world.hub_ids();
-        l.world.tick_surface_ripples(&mut l.server, dog, &ids);
+        let enemies = l.world.surface_enemies(&l.server, &ids);
+        l.world.tick_surface_ripples(&mut l.server, dog, &enemies);
         assert!(l.outgoing(dog, MESSAGE).is_empty());
         l.world.uptime += 10.;
-        l.world.tick_surface_ripples(&mut l.server, dog, &ids);
+        let enemies = l.world.surface_enemies(&l.server, &ids);
+        l.world.tick_surface_ripples(&mut l.server, dog, &enemies);
         assert_eq!(l.outgoing(dog, MESSAGE).len(), 1);
         // A natural ripple (door, client report) delays the next one to 20 s.
         let mut w = NetworkWriter::new();
@@ -535,10 +539,12 @@ mod tests {
         let mut r = sl_mirror::NetworkReader::new(w.as_slice());
         l.world.surface_ripple_cmd(dog, &mut r);
         l.world.uptime += 15.;
-        l.world.tick_surface_ripples(&mut l.server, dog, &ids);
+        let enemies = l.world.surface_enemies(&l.server, &ids);
+        l.world.tick_surface_ripples(&mut l.server, dog, &enemies);
         assert!(l.outgoing(dog, MESSAGE).is_empty());
         l.world.uptime += 5.;
-        l.world.tick_surface_ripples(&mut l.server, dog, &ids);
+        let enemies = l.world.surface_enemies(&l.server, &ids);
+        l.world.tick_surface_ripples(&mut l.server, dog, &enemies);
         assert_eq!(l.outgoing(dog, MESSAGE).len(), 1);
     }
 
@@ -579,7 +585,7 @@ mod tests {
         l.set_role(other, Role::ClassD);
         let at = l.server.identity(dog).unwrap().position;
         l.server.identity_mut(human).unwrap().position = [at[0] + 20., at[1], at[2]];
-        l.world.movement.observers.clear();
+        l.world.movement.views.clear();
         assert!(!l.world.validate_visibility(&l.server, dog, human).0);
         l.world.sessions.get_mut(&human).unwrap().voice.talk(l.server.local_time() + 10.);
         assert!(l.world.validate_visibility(&l.server, dog, human).0);

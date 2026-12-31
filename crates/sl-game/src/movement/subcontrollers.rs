@@ -55,7 +55,7 @@ impl World {
         };
         self.animation_cue(super::bodies::Cue::Subcontroller(id, class, payload.first().copied().unwrap_or(0)));
         let mut w = NetworkWriter::new();
-        w.write_u16(message_id(MESSAGE));
+        w.write_u16(const { message_id(MESSAGE) });
         super::scp939::write_hub(self, &mut w, Some(id));
         w.write_u8(self.current_role(id).unwrap().role as i8 as u8);
         w.write_u8(index);

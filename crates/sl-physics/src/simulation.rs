@@ -262,6 +262,10 @@ impl Simulation {
     pub fn contains(&self, id: u32) -> bool {
         self.bodies.contains_key(&id)
     }
+    /// Whether every body in it still exists.
+    pub fn all(&self, exists: impl Fn(u32) -> bool) -> bool {
+        self.bodies.keys().all(|&id| exists(id))
+    }
     /// Destroys the bodies that no longer exist.
     pub fn retain(&mut self, keep: impl Fn(u32) -> bool) {
         let gone: Vec<u32> = self.bodies.keys().copied().filter(|&id| !keep(id)).collect();

@@ -218,7 +218,7 @@ impl World {
             return;
         }
         let mut w = NetworkWriter::new();
-        w.write_u16(message_id("DrawableLine.DrawableLineMessage"));
+        w.write_u16(const { message_id("DrawableLine.DrawableLineMessage") });
         w.write_bool(true);
         w.write_f32(self.lines.duration.unwrap_or(duration));
         w.write_bool(true);

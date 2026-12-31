@@ -182,11 +182,15 @@ void CharacterControllerManager::releaseController(PxController& controller)
 		}
 	}
 
-	PxShape* shape = NULL;
-	PxU32 nb = controller.getActor()->getShapes(&shape, 1);
-	PX_ASSERT(nb==1);
-	PX_UNUSED(nb);
-	mCCTShapes.erase(shape);
+	// rust-sl: it may be gone already.
+	if(controller.getActor())
+	{
+		PxShape* shape = NULL;
+		PxU32 nb = controller.getActor()->getShapes(&shape, 1);
+		PX_ASSERT(nb==1);
+		PX_UNUSED(nb);
+		mCCTShapes.erase(shape);
+	}
 
 	if(controller.getType() == PxControllerShapeType::eCAPSULE) 
 	{

@@ -11,7 +11,13 @@ use crate::consts::{DEFAULT_WINDOW_SIZE as WINDOW, MAX_SEQUENCE};
 use crate::packet::{self as pk, DeliveryMethod, PacketProperty};
 use crate::relative_sequence;
 
+/// How long a datagram may wait for the system to have room for it.
+pub const MOST_WAIT: Duration = Duration::from_millis(100);
 const MERGE_SIZE_THRESHOLD: usize = 20;
+/// Whoever does not confirm a packet for this long, or lets this much pile up, is gone or wants the server to run out of memory.
+/// A client that hangs still confirms: that is the job of a thread of its own.
+const MOST_SILENCE: Duration = Duration::from_secs(30);
+const MOST_QUEUED: usize = 64 * 1024 * 1024;
 /// `(_windowSize - 1) / 8 + 2` payload bytes + 4 header = 13.
 const ACK_PACKET_SIZE: usize = 4 + (WINDOW - 1) / 8 + 2;
 
@@ -28,8 +34,22 @@ pub struct ChannelIo<'a> {
     pub now: Instant,
     pub mtu: usize,
     pub resend_delay: Duration,
+    /// When packets last had to wait on this machine, for `MOST_WAIT` at most. None from before that left any earlier.
+    pub jammed: Option<Instant>,
+    /// Brought forward to when a packet has to be sent again.
+    pub due: Instant,
+    /// Set if the other side stopped to confirm what it gets.
+    pub stuck: bool,
     pub send: &'a mut Vec<Vec<u8>>,
     pub recv: &'a mut Vec<Received>,
+}
+
+impl ChannelIo<'_> {
+    /// When a packet from back then counts as lost.
+    fn lost(&self, sent: Instant) -> Instant {
+        let left = self.jammed.map_or(sent, |jammed| jammed.min(sent + MOST_WAIT).max(sent));
+        left + self.resend_delay
+    }
 }
 
 pub enum Channel {
@@ -50,7 +70,10 @@ impl Channel {
 
     pub fn enqueue(&mut self, packet: Vec<u8>) {
         match self {
-            Channel::Reliable(c) => c.outgoing.push_back(packet),
+            Channel::Reliable(c) => {
+                c.queued += packet.len();
+                c.outgoing.push_back(packet);
+            }
             Channel::Sequenced(c) => c.outgoing.push_back(packet),
         }
     }
@@ -71,7 +94,7 @@ impl Channel {
     }
 
     /// Returns true if the channel must be (re)added to the peer's send queue.
-    pub fn process_packet(&mut self, packet: Vec<u8>, io: &mut ChannelIo) -> bool {
+    pub fn process_packet(&mut self, packet: &[u8], io: &mut ChannelIo) -> bool {
         match self {
             Channel::Reliable(c) => c.process_packet(packet, io),
             Channel::Sequenced(c) => c.process_packet(packet, io),
@@ -90,6 +113,10 @@ pub struct ReliableChannel {
     ordered: bool,
     delivery: DeliveryMethod,
     outgoing: VecDeque<Vec<u8>>,
+    /// The bytes in `outgoing`.
+    queued: usize,
+    /// Since when the first of the packets on their way is the first.
+    waiting: Option<(i32, Instant)>,
     outgoing_acks: [u8; ACK_PACKET_SIZE],
     pending: [Pending; WINDOW],
     received: Vec<Option<Vec<u8>>>,
@@ -111,6 +138,8 @@ impl ReliableChannel {
             ordered,
             delivery: if ordered { DeliveryMethod::ReliableOrdered } else { DeliveryMethod::ReliableUnordered },
             outgoing: VecDeque::with_capacity(64),
+            queued: 0,
+            waiting: None,
             outgoing_acks: acks,
             pending: std::array::from_fn(|_| Pending::default()),
             received: if ordered { (0..WINDOW).map(|_| None).collect() } else { Vec::new() },
@@ -145,12 +174,14 @@ impl ReliableChannel {
             m.extend_from_slice(&(body as u16).to_le_bytes());
             m.extend_from_slice(&front[4..]);
             used += body + 2;
+            self.queued -= front.len();
             self.outgoing.pop_front();
         }
-        match merged {
-            Some(m) => m,
-            None => self.outgoing.pop_front().expect("next_outgoing on empty queue"),
-        }
+        merged.unwrap_or_else(|| {
+            let next = self.outgoing.pop_front().expect("next_outgoing on empty queue");
+            self.queued -= next.len();
+            next
+        })
     }
 
     fn process_ack(&mut self, packet: &[u8]) {
@@ -199,23 +230,28 @@ impl ReliableChannel {
             let slot = &mut self.pending[(s as usize) % WINDOW];
             if let Some(p) = &slot.packet {
                 has_pending = true;
-                let due = match slot.sent_at {
-                    Some(t) => io.now.duration_since(t) >= io.resend_delay,
-                    None => true,
-                };
-                if due {
+                if slot.sent_at.is_none_or(|t| io.now >= io.lost(t)) {
                     slot.sent_at = Some(io.now);
                     io.send.push(p.clone());
+                }
+                if let Some(t) = slot.sent_at {
+                    io.due = io.due.min(io.lost(t));
                 }
             }
             s = (s + 1) % MAX_SEQUENCE;
         }
+        self.waiting = match self.waiting {
+            _ if !has_pending => None,
+            Some((first, since)) if first == self.local_window_start => Some((first, since)),
+            _ => Some((self.local_window_start, io.now)),
+        };
+        io.stuck |= self.queued > MOST_QUEUED || self.waiting.is_some_and(|(_, since)| io.now - since > MOST_SILENCE);
         has_pending || self.must_send_acks || !self.outgoing.is_empty()
     }
 
     /// `ProcessIncomingPacket`: splits `ReliableMerged` into channeled sub-packets.
-    fn deliver(&self, packet: Vec<u8>, io: &mut ChannelIo) {
-        if pk::property(&packet) == PacketProperty::ReliableMerged as u8 {
+    fn deliver(&self, packet: &[u8], io: &mut ChannelIo) {
+        if pk::property(packet) == PacketProperty::ReliableMerged as u8 {
             let mut pos = 4;
             while pos + 2 <= packet.len() {
                 let n = u16::from_le_bytes([packet[pos], packet[pos + 1]]) as usize;
@@ -224,22 +260,22 @@ impl ReliableChannel {
                     break;
                 }
                 let mut sub = Vec::with_capacity(4 + n);
-                sub.extend_from_slice(&[PacketProperty::Channeled as u8, 0, 0, pk::channel_id(&packet)]);
+                sub.extend_from_slice(&[PacketProperty::Channeled as u8, 0, 0, pk::channel_id(packet)]);
                 sub.extend_from_slice(&packet[pos..pos + n]);
                 pos += n;
                 io.recv.push(Received::Reliable(self.delivery, sub));
             }
         } else {
-            io.recv.push(Received::Reliable(self.delivery, packet));
+            io.recv.push(Received::Reliable(self.delivery, packet.to_vec()));
         }
     }
 
-    fn process_packet(&mut self, packet: Vec<u8>, io: &mut ChannelIo) -> bool {
-        if pk::property(&packet) == PacketProperty::Ack as u8 {
-            self.process_ack(&packet);
+    fn process_packet(&mut self, packet: &[u8], io: &mut ChannelIo) -> bool {
+        if pk::property(packet) == PacketProperty::Ack as u8 {
+            self.process_ack(packet);
             return false;
         }
-        let seq = pk::sequence(&packet) as i32;
+        let seq = pk::sequence(packet) as i32;
         if seq >= MAX_SEQUENCE {
             return false;
         }
@@ -270,7 +306,7 @@ impl ReliableChannel {
             self.remote_seq = (self.remote_seq + 1) % MAX_SEQUENCE;
             if self.ordered {
                 while let Some(p) = self.received[(self.remote_seq as usize) % WINDOW].take() {
-                    self.deliver(p, io);
+                    self.deliver(&p, io);
                     self.remote_seq = (self.remote_seq + 1) % MAX_SEQUENCE;
                 }
             } else {
@@ -282,7 +318,7 @@ impl ReliableChannel {
             return true;
         }
         if self.ordered {
-            self.received[idx] = Some(packet);
+            self.received[idx] = Some(packet.to_vec());
         } else {
             self.early_received[idx] = true;
             self.deliver(packet, io);
@@ -318,8 +354,7 @@ impl SequencedChannel {
 
     fn send_next_packets(&mut self, io: &mut ChannelIo) -> bool {
         if self.reliable && self.outgoing.is_empty() {
-            let due = self.last_send.is_none_or(|t| io.now.duration_since(t) >= io.resend_delay);
-            if due {
+            if self.last_send.is_none_or(|t| io.now >= io.lost(t)) {
                 if let Some(p) = &self.last_packet {
                     self.last_send = Some(io.now);
                     io.send.push(p.clone());
@@ -346,24 +381,27 @@ impl SequencedChannel {
             pk::set_sequence(&mut ack, self.remote_seq);
             io.send.push(ack);
         }
+        if let Some(t) = self.last_send.filter(|_| self.last_packet.is_some()) {
+            io.due = io.due.min(io.lost(t));
+        }
         self.last_packet.is_some()
     }
 
-    fn process_packet(&mut self, packet: Vec<u8>, io: &mut ChannelIo) -> bool {
-        if pk::is_fragmented(&packet) {
+    fn process_packet(&mut self, packet: &[u8], io: &mut ChannelIo) -> bool {
+        if pk::is_fragmented(packet) {
             return false;
         }
-        if pk::property(&packet) == PacketProperty::Ack as u8 {
+        if pk::property(packet) == PacketProperty::Ack as u8 {
             if self.reliable {
                 if let Some(lp) = &self.last_packet {
-                    if pk::sequence(&packet) == pk::sequence(lp) {
+                    if pk::sequence(packet) == pk::sequence(lp) {
                         self.last_packet = None;
                     }
                 }
             }
             return false;
         }
-        let seq = pk::sequence(&packet);
+        let seq = pk::sequence(packet);
         let rel = relative_sequence(seq as i32, self.remote_seq as i32);
         if (seq as i32) < MAX_SEQUENCE && rel > 0 {
             self.remote_seq = seq;
@@ -383,7 +421,76 @@ mod tests {
     use super::*;
 
     fn io<'a>(send: &'a mut Vec<Vec<u8>>, recv: &'a mut Vec<Received>) -> ChannelIo<'a> {
-        ChannelIo { now: Instant::now(), mtu: 1024, resend_delay: Duration::from_millis(27), send, recv }
+        ChannelIo {
+            now: Instant::now(),
+            mtu: 1024,
+            resend_delay: Duration::from_millis(27),
+            jammed: None,
+            due: Instant::now() + Duration::from_secs(1),
+            stuck: false,
+            send,
+            recv,
+        }
+    }
+
+    fn push(channel: &mut ReliableChannel, packet: Vec<u8>) {
+        channel.queued += packet.len();
+        channel.outgoing.push_back(packet);
+    }
+
+    #[test]
+    fn whoever_confirms_nothing_is_noticed() {
+        let mut channel = Channel::new(2);
+        let start = Instant::now();
+        let look = |channel: &mut Channel, seconds: u64| {
+            let (mut send, mut recv) = (Vec::new(), Vec::new());
+            let mut io = io(&mut send, &mut recv);
+            io.now = start + Duration::from_secs(seconds);
+            channel.send_next_packets(&mut io);
+            io.stuck
+        };
+        channel.enqueue(channeled(b"first"));
+        assert!(!look(&mut channel, 0) && !look(&mut channel, 29));
+        // The confirmation of one packet is enough to wait for the next.
+        let mut ack = vec![PacketProperty::Ack as u8, 0, 0, 2];
+        ack.extend([0; ACK_PACKET_SIZE - 4]);
+        ack[4] = 1;
+        let (mut send, mut recv) = (Vec::new(), Vec::new());
+        channel.process_packet(&ack, &mut io(&mut send, &mut recv));
+        assert!(!look(&mut channel, 40));
+        channel.enqueue(channeled(b"second"));
+        assert!(!look(&mut channel, 100) && !look(&mut channel, 130) && look(&mut channel, 131));
+
+        let mut channel = Channel::new(2);
+        for _ in 0..64 * 1024 {
+            channel.enqueue(vec![PacketProperty::Channeled as u8; 1000]);
+        }
+        assert!(!look(&mut channel, 0));
+        for _ in 0..4 * 1024 {
+            channel.enqueue(vec![PacketProperty::Channeled as u8; 1000]);
+        }
+        assert!(look(&mut channel, 0));
+        let Channel::Reliable(c) = &channel else { panic!() };
+        assert_eq!(c.queued, c.outgoing.iter().map(Vec::len).sum::<usize>());
+    }
+
+    #[test]
+    fn a_packet_is_not_lost_for_having_waited_here() {
+        let mut channel = Channel::new(2);
+        channel.enqueue(channeled(b"hello"));
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let mut sent_after = |now: u64, jammed: Option<u64>| {
+            let (mut send, mut recv) = (Vec::new(), Vec::new());
+            channel.send_next_packets(&mut ChannelIo { now: ms(now), jammed: jammed.map(ms), ..io(&mut send, &mut recv) });
+            send.len()
+        };
+        assert_eq!((sent_after(0, None), sent_after(26, None)), (1, 0));
+        // It only left after forty milliseconds.
+        assert_eq!((sent_after(66, Some(40)), sent_after(67, Some(40))), (0, 1));
+        // A jam that was over by then does not matter, and one that never ends delays it only for as long as a datagram waits.
+        assert_eq!((sent_after(93, Some(40)), sent_after(94, Some(40))), (0, 1));
+        assert_eq!((sent_after(220, Some(220)), sent_after(221, Some(221))), (0, 1));
     }
 
     fn channeled(payload: &[u8]) -> Vec<u8> {
@@ -398,14 +505,14 @@ mod tests {
         let (mut s, mut r) = (Vec::new(), Vec::new());
         for i in 0..3u8 {
             // force separate packets: big payloads defeat merging
-            tx.outgoing.push_back(channeled(&vec![i; 600]));
+            push(&mut tx, channeled(&vec![i; 600]));
         }
         tx.send_next_packets(&mut io(&mut s, &mut r));
         assert_eq!(s.len(), 3);
         // deliver out of order: 2, 0, 1
         let (mut s2, mut r2) = (Vec::new(), Vec::new());
         for i in [2usize, 0, 1] {
-            rx.process_packet(s[i].clone(), &mut io(&mut s2, &mut r2));
+            rx.process_packet(&s[i], &mut io(&mut s2, &mut r2));
         }
         let got: Vec<u8> = r2
             .iter()
@@ -419,7 +526,7 @@ mod tests {
         let (mut s3, mut r3) = (Vec::new(), Vec::new());
         rx.send_next_packets(&mut io(&mut s3, &mut r3));
         assert_eq!(s3[0].len(), ACK_PACKET_SIZE);
-        tx.process_packet(s3[0].clone(), &mut io(&mut s, &mut r));
+        tx.process_packet(&s3[0].clone(), &mut io(&mut s, &mut r));
         assert_eq!(tx.local_window_start, 3);
     }
 
@@ -427,7 +534,7 @@ mod tests {
     fn reliable_merges_small_packets() {
         let mut tx = ReliableChannel::new(true, 2);
         for i in 0..5u8 {
-            tx.outgoing.push_back(channeled(&[i, i]));
+            push(&mut tx, channeled(&[i, i]));
         }
         let (mut s, mut r) = (Vec::new(), Vec::new());
         tx.send_next_packets(&mut io(&mut s, &mut r));
@@ -435,7 +542,7 @@ mod tests {
         assert_eq!(pk::property(&s[0]), PacketProperty::ReliableMerged as u8);
         let mut rx = ReliableChannel::new(true, 2);
         let (mut s2, mut r2) = (Vec::new(), Vec::new());
-        rx.process_packet(s[0].clone(), &mut io(&mut s2, &mut r2));
+        rx.process_packet(&s[0], &mut io(&mut s2, &mut r2));
         assert_eq!(r2.len(), 5);
     }
 
@@ -445,9 +552,9 @@ mod tests {
         let (mut s, mut r) = (Vec::new(), Vec::new());
         let mut p = channeled(&[9]);
         pk::set_sequence(&mut p, 5);
-        rx.process_packet(p.clone(), &mut io(&mut s, &mut r));
+        rx.process_packet(&p, &mut io(&mut s, &mut r));
         pk::set_sequence(&mut p, 3);
-        rx.process_packet(p, &mut io(&mut s, &mut r));
+        rx.process_packet(&p, &mut io(&mut s, &mut r));
         assert_eq!(r.len(), 1);
     }
 }

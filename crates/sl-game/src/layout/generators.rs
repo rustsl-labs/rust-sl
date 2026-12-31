@@ -51,6 +51,8 @@ pub(super) struct Controller {
     flags: u8,
     last_activator: Footprint,
     unlock_after: f64,
+    /// How long it is busy after something was tried, even in vain.
+    cooldown: f32,
     deny_after: f64,
     lever_at: f64,
     current: f32,
@@ -158,6 +160,7 @@ impl World {
             flags: data.flags,
             last_activator: Footprint::default(),
             unlock_after: 0.,
+            cooldown: 0.,
             deny_after: srv.local_time() + f64::from(config.denied),
             lever_at: 0.,
             current: 0.,
@@ -207,12 +210,18 @@ impl World {
         if now < g.unlock_after || (collider != 0 && g.flags & OPEN == 0) {
             return true;
         }
+        // EmergencyGenerator, which nobody unlocks.
+        if g.emergency.is_some() && collider == 0 && g.flags & UNLOCKED == 0 {
+            return true;
+        }
         let (by, generator, lever) = (Player(player), api::Generator(i as u32), collider == 1);
         if !allowed!(self, srv, PlayerInteractingGenerator { player: by, generator, lever }) {
+            self.generator_busy(i, now, None);
             return true;
         }
         let before = self.layout.generators[i].flags;
         let g = &self.layout.generators[i];
+        // What it is busy with now, or nothing if that was in vain.
         let delay = match collider {
             0 if g.flags & UNLOCKED != 0 => {
                 let allowed = if g.flags & OPEN == 0 {
@@ -220,14 +229,12 @@ impl World {
                 } else {
                     allowed!(self, srv, PlayerClosingGenerator { player: by, generator })
                 };
-                if !allowed {
-                    return true;
-                }
                 let g = &mut self.layout.generators[i];
-                g.flags ^= OPEN;
-                g.config.toggle
+                allowed.then(|| {
+                    g.flags ^= OPEN;
+                    g.config.toggle
+                })
             }
-            0 if g.emergency.is_some() => return true,
             0 => {
                 let (flags, callback) = self.facility_permissions(player);
                 let policy = Policy {
@@ -235,30 +242,32 @@ impl World {
                     require_all: false,
                     bypass_2176: false,
                 };
-                let ok = policy.check(flags);
-                if !ok && now < g.deny_after {
-                    return true;
-                }
-                let asked = ask!(self, srv, PlayerUnlockingGenerator { player: by, generator, can_open: ok });
-                let Some(ok) = asked.map(|e| e.can_open) else { return true };
+                let (ok, heard) = (policy.check(flags), now >= g.deny_after);
+                // Nobody hears of another try while the last one is still being refused.
+                let can_open = if ok || heard {
+                    ask!(self, srv, PlayerUnlockingGenerator { player: by, generator, can_open: ok }).map(|e| e.can_open)
+                } else {
+                    None
+                };
                 // Scp079Generator RequesterLogSignature.
-                let signature = "GEN_EMERGENCY_POWER_STATION".into();
-                self.permission_used(srv, callback, ok, &Requester { required: policy.required, signature });
-                let g = &mut self.layout.generators[i];
-                if !ok {
-                    srv.send_rpc(
-                        net,
-                        g.component as u8,
-                        function_hash(DENIED),
-                        &flags.to_le_bytes(),
-                        RELIABLE,
-                        true,
-                    );
-                    g.deny_after = now + f64::from(g.config.denied);
-                    return true;
+                let requester = Requester { required: policy.required, signature: "GEN_EMERGENCY_POWER_STATION".into() };
+                match can_open {
+                    Some(true) => {
+                        self.permission_used(srv, callback, true, &requester);
+                        let g = &mut self.layout.generators[i];
+                        g.flags |= UNLOCKED;
+                        Some(g.config.unlock)
+                    }
+                    Some(false) if heard => {
+                        let g = &mut self.layout.generators[i];
+                        g.deny_after = now + f64::from(g.config.denied);
+                        let component = g.component as u8;
+                        self.permission_used(srv, callback, false, &requester);
+                        srv.send_rpc(net, component, function_hash(DENIED), &flags.to_le_bytes(), RELIABLE, true);
+                        None
+                    }
+                    _ => None,
                 }
-                g.flags |= UNLOCKED;
-                g.config.unlock
             }
             1 => {
                 let scp = self
@@ -272,23 +281,22 @@ impl World {
                 } else {
                     allowed!(self, srv, PlayerDeactivatingGenerator { player: by, generator })
                 };
-                if !allowed {
-                    return true;
-                }
                 let activator = if self.layout.generators[i].flags & ACTIVATING == 0 {
                     self.footprint(player)
                 } else {
                     Footprint::default()
                 };
                 let g = &mut self.layout.generators[i];
-                g.last_activator = activator;
-                g.flags ^= ACTIVATING;
-                g.lever_at = now;
-                g.config.toggle
+                allowed.then(|| {
+                    g.last_activator = activator;
+                    g.flags ^= ACTIVATING;
+                    g.lever_at = now;
+                    g.config.toggle
+                })
             }
-            _ => 1.,
+            _ => Some(1.),
         };
-        self.layout.generators[i].unlock_after = now + f64::from(delay);
+        self.generator_busy(i, now, delay);
         self.sync_generator(i, None);
         self.emergency_activating(i);
         let flags = self.layout.generators[i].flags;
@@ -300,8 +308,16 @@ impl World {
             (ACTIVATING, _) => tell!(self, srv, PlayerDeactivatedGenerator { player: by, generator }),
             _ => {}
         }
-        tell!(self, srv, PlayerInteractedGenerator { player: by, generator, lever });
+        if delay.is_some() {
+            tell!(self, srv, PlayerInteractedGenerator { player: by, generator, lever });
+        }
         true
+    }
+    /// Nobody can use a generator for a while. Without a new `delay` that is as long as the last time.
+    fn generator_busy(&mut self, i: usize, now: f64, delay: Option<f32>) {
+        let g = &mut self.layout.generators[i];
+        g.cooldown = delay.unwrap_or(g.cooldown);
+        g.unlock_after = now + f64::from(g.cooldown);
     }
 
     pub(crate) fn generator_count(&self) -> usize {

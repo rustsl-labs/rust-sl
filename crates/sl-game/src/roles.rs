@@ -93,6 +93,11 @@ impl PlayerRoleManager {
             self.role
         }
     }
+    /// `HumanRole.UsesUnitNames`.
+    fn uses_units(&self) -> bool {
+        use Role::*;
+        matches!(self.role, NtfSpecialist | NtfSergeant | NtfCaptain | NtfPrivate | FacilityGuard)
+    }
     pub(crate) fn write_spawn_data(&self, w: &mut NetworkWriter, owner: bool, extra: &[u8]) {
         use Role::*;
         if owner {
@@ -107,9 +112,7 @@ impl PlayerRoleManager {
                 } // SpectatorSpawnReason.None
                 return;
             }
-            NtfSpecialist | NtfSergeant | NtfCaptain | NtfPrivate | FacilityGuard => {
-                w.write_u8(self.unit)
-            }
+            _ if self.uses_units() => w.write_u8(self.unit),
             Scp0492 => {
                 w.write_u16(self.zombie_health);
                 w.write_bool(self.confirm_revive);
@@ -150,11 +153,19 @@ impl World {
             let flags = SpawnFlags(role.flags & SpawnFlags::ALL.0);
             let event = ask!(self, srv, PlayerChangingRole { player, old, role: role.role, reason: role.reason, flags });
             let Some(asked) = event else { return };
+            // A plugin may have taken a dummy away.
+            if self.current_role(id).is_none() {
+                return;
+            }
             (role.role, role.reason) = (asked.role, asked.reason);
             role.flags = role.flags & !SpawnFlags::ALL.0 | asked.flags.0;
         }
         if role.role == Role::CustomRole {
             role.role = Role::None;
+        }
+        // HumanRole.Init: everybody belongs to the last unit. A wave gives them its own.
+        if role.uses_units() && !matches!(role.reason, RoleChangeReason::Respawn | RoleChangeReason::RespawnMiniwave) {
+            role.unit = self.waves.units().len().saturating_sub(1).min(255) as u8;
         }
         // PlayerRoleManager.OnServerRoleSet, before InitializeNewRole.
         self.round_on_role_set(id, role.role, role.reason);
@@ -227,6 +238,9 @@ impl World {
         self.hazards_role_changed(id);
         self.clouds_role_changed(id);
         self.scp939_role_change(id, role.role);
+        if let Some(session) = self.sessions.get_mut(&id) {
+            session.voice.begin();
+        }
         self.scp173_role_change(srv, id, role.role);
         self.scp1507_role_change(id, role.role);
         self.scanner_role_changed(srv, id, prev, role.role);
@@ -264,7 +278,7 @@ impl World {
     pub(crate) fn role_pack(&mut self, srv: &Server, receiver: u32) -> NetworkWriter {
         let ids = self.hub_ids();
         let mut w = NetworkWriter::new();
-        w.write_u16(message_id("PlayerRoles.RoleSyncInfoPack"));
+        w.write_u16(const { message_id("PlayerRoles.RoleSyncInfoPack") });
         w.write_u16(ids.len() as u16);
         let gameplay = self.sessions[&receiver].permissions & 0x800 != 0;
         for id in ids {
@@ -308,7 +322,7 @@ impl World {
         count: usize,
         rng: &mut UnityRandom<impl crate::unity_random::Source>,
     ) -> Vec<u32> {
-        let now = time::OffsetDateTime::now_utc().unix_timestamp();
+        let now = crate::chance::utc().unix_timestamp();
         // Hold a stable sidecar lock across the ticket file replacement.
         let locked = self
             .ticket_path
@@ -422,7 +436,7 @@ impl World {
         }
         let mut queue: Vec<_> = (0..humans.len()).map(|_| assignment.next_human()).collect();
         // CollectionExtensions.ShuffleList uses its own System.Random.
-        queue.shuffle(&mut rand::thread_rng());
+        queue.shuffle(&mut crate::chance::Chance);
         for role in queue {
             let score = |id: &u32| {
                 let user = self.sessions[id].user.as_ref().unwrap();

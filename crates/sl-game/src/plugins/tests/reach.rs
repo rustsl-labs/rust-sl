@@ -165,3 +165,19 @@ async fn waves_come_as_plugins_say() {
     l.world.spawn_wave(&mut l.server, 0);
     assert!(spy.took::<WaveRespawning>().is_empty() && spy.took::<WaveRespawned>().is_empty());
 }
+
+/// A plugin takes the number of what it adds at once, here before the first object of the round has one.
+#[tokio::test]
+async fn what_a_plugin_adds_before_the_map_is_there_appears_on_it() {
+    let mut l = lobby(1).await;
+    let spy = Spy::new(&mut l);
+    let lamp = Rc::new(Cell::new(None));
+    let made = lamp.clone();
+    spy.on(move |_: &mut MapGenerating| made.set(Some(Toy::light(Color::WHITE, 1., 5., Vec3::new(0., 300., 0.)))));
+    l.world.round.restart_pending = true;
+    crate::Game::update(&mut l.world, &mut l.server, 0.05);
+    let lamp = lamp.take().expect("a new map");
+    assert!(l.world.toy(lamp.0).is_some());
+    assert_eq!(l.plugin(|| lamp.position()), Vec3::new(0., 300., 0.));
+    assert_eq!(l.server.spawned().keys().next(), Some(&lamp.0));
+}

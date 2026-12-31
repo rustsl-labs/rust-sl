@@ -1,6 +1,6 @@
 //! Per-connection state machine. Ports the server-relevant parts of `LiteNetPeer.cs` + `NetPeer.cs`:
 //! ping/pong & RTT, MTU discovery, packet merging, fragmentation/reassembly, channel dispatch,
-//! graceful shutdown. Owned exclusively by the manager task (no interior locking).
+//! graceful shutdown. Owned exclusively by the manager (no interior locking).
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -19,6 +19,17 @@ const MAX_MTU_CHECK_ATTEMPTS: u32 = 4;
 const SHUTDOWN_DELAY: f32 = 300.0;
 const RESEND_FIXED_DELAY: f32 = 25.0;
 const RESEND_RTT_MULTIPLIER: f32 = 2.1;
+/// How long an acknowledgement waits for a frame to go along with. The other side sends again after `RESEND_FIXED_DELAY`
+/// at the earliest.
+const ACK_DELAY: Duration = Duration::from_millis(17);
+/// How much of messages that are not complete yet a peer may leave here. The largest a client has to send is far smaller.
+const MOST_INCOMPLETE: usize = 4 * 1024 * 1024;
+/// What a part of one takes besides its bytes.
+const PART: usize = 64;
+/// A peer that was heard of within this many milliseconds is there, whatever a packet that anybody can forge says.
+const THERE: f32 = 1000.;
+/// The timers of a peer without anything to do run at least this often.
+const REST: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectionState {
@@ -103,6 +114,11 @@ pub struct Peer {
     ping_started: Option<Instant>,
     remote_time_delta: i64,
     pub time_since_last_packet: f32,
+    /// When it was last updated, and when it has to be again even if no frame ends until then.
+    updated: Instant,
+    pub due: Instant,
+    /// When packets last had to wait on this machine, `ChannelIo::jammed`.
+    pub jammed: Option<Instant>,
 
     channels: Vec<Option<Channel>>,
     channel_queue: VecDeque<u8>,
@@ -113,6 +129,8 @@ pub struct Peer {
     merge_count: usize,
 
     holded: HashMap<u16, IncomingFragments>,
+    /// The bytes that `holded` takes.
+    incomplete: usize,
     fragment_id: u16,
     max_fragments: u16,
 
@@ -120,6 +138,10 @@ pub struct Peer {
     shutdown_timer: f32,
     accept_packet: Vec<u8>,
 
+    /// Why this peer has to go, if it does what no client would.
+    pub misuse: Option<&'static str>,
+    /// The answer to the last ping. One is enough for however many came at once.
+    pong: Option<Vec<u8>>,
     /// Raw datagrams to send to `addr`, drained by the manager.
     pub outbox: Vec<Vec<u8>>,
     /// Payloads for the application, drained by the manager.
@@ -162,6 +184,9 @@ impl Peer {
             ping_started: None,
             remote_time_delta: 0,
             time_since_last_packet: 0.0,
+            updated: Instant::now(),
+            due: Instant::now(),
+            jammed: None,
             channels: (0..n).map(|_| None).collect(),
             channel_queue: VecDeque::new(),
             in_queue: vec![false; n],
@@ -169,11 +194,14 @@ impl Peer {
             merge,
             merge_count: 0,
             holded: HashMap::new(),
+            incomplete: 0,
             fragment_id: 0,
             max_fragments: cfg.max_fragments,
             shutdown_packet: None,
             shutdown_timer: 0.0,
             accept_packet: Vec::new(),
+            misuse: None,
+            pong: None,
             outbox: Vec::new(),
             inbox: Vec::new(),
         };
@@ -199,6 +227,11 @@ impl Peer {
         p.connect_num = req.connection_number;
         p.shutdown(data, false);
         p
+    }
+
+    /// Starts the timers.
+    pub fn begin(&mut self, now: Instant) {
+        (self.updated, self.due) = (now, now);
     }
 
     fn set_connect_num(&mut self, n: u8) {
@@ -256,8 +289,14 @@ impl Peer {
         self.channels[idx as usize].get_or_insert_with(|| Channel::new(idx))
     }
 
-    /// `SendInternal`.
-    pub fn send(&mut self, data: &[u8], channel_number: u8, method: DeliveryMethod) -> Result<(), SendError> {
+    /// The bytes that `send` needs in front of the data.
+    pub fn header_size(method: DeliveryMethod) -> usize {
+        let property = if method == DeliveryMethod::Unreliable { PacketProperty::Unreliable } else { PacketProperty::Channeled };
+        property.header_size()
+    }
+
+    /// `SendInternal` of a packet whose header is still empty.
+    pub fn send(&mut self, mut packet: Vec<u8>, channel_number: u8, method: DeliveryMethod) -> Result<(), SendError> {
         if self.state != ConnectionState::Connected {
             return Err(SendError::NotConnected);
         }
@@ -271,7 +310,8 @@ impl Peer {
         };
         let hs = prop.header_size();
         let mtu = self.mtu;
-        if data.len() + hs > mtu {
+        if packet.len() > mtu {
+            let data = &packet[hs..];
             if method != DeliveryMethod::ReliableOrdered && method != DeliveryMethod::ReliableUnordered {
                 return Err(SendError::TooBig(data.len(), mtu - hs));
             }
@@ -294,14 +334,11 @@ impl Peer {
             self.queue_channel(ci);
             return Ok(());
         }
-        let mut p = Vec::with_capacity(hs + data.len());
-        p.push(prop as u8);
-        p.resize(hs, 0);
-        p.extend_from_slice(data);
+        packet[0] = prop as u8;
         match chan {
-            None => self.unreliable.push(p),
+            None => self.unreliable.push(packet),
             Some(ci) => {
-                self.channel(ci).enqueue(p);
+                self.channel(ci).enqueue(packet);
                 self.queue_channel(ci);
             }
         }
@@ -344,13 +381,19 @@ impl Peer {
             && pk::connection_number(p) == self.connect_num
     }
 
+    /// Whether something came from it just now.
+    pub fn is_there(&self) -> bool {
+        self.time_since_last_packet < THERE
+    }
+
     /// `ProcessConnectRequest` (server-side states only).
     pub fn process_connect_request(&mut self, req: &pk::ConnectRequestPacket) -> ConnectRequestResult {
         match self.state {
             ConnectionState::Connected => {
                 if req.connection_time == self.connect_time {
                     self.outbox.push(self.accept_packet.clone());
-                } else if req.connection_time > self.connect_time {
+                } else if req.connection_time > self.connect_time && !self.is_there() {
+                    // One that is really new asks again.
                     return ConnectRequestResult::Reconnection;
                 }
             }
@@ -371,17 +414,17 @@ impl Peer {
     }
 
     /// `AddReliablePacket`: reassembles fragments, then delivers.
-    fn add_reliable(&mut self, method: DeliveryMethod, p: Vec<u8>) {
-        if !pk::is_fragmented(&p) {
-            self.inbox.push(Delivery { channel: pk::channel_id(&p) / 4, method, data: p[4..].to_vec() });
+    fn add_reliable(&mut self, method: DeliveryMethod, p: &[u8]) {
+        if !pk::is_fragmented(p) {
+            self.inbox.push(Delivery { channel: pk::channel_id(p) / 4, method, data: p[4..].to_vec() });
             return;
         }
-        let total = pk::fragments_total(&p);
+        let total = pk::fragments_total(p);
         if total == 0 || total > self.max_fragments {
             return;
         }
-        let fid = pk::fragment_id(&p);
-        let ch = pk::channel_id(&p);
+        let fid = pk::fragment_id(p);
+        let ch = pk::channel_id(p);
         let limit = MAX_FRAGMENTS_IN_WINDOW * self.channels_count as usize * 2;
         if !self.holded.contains_key(&fid) {
             if self.holded.len() >= limit {
@@ -391,17 +434,24 @@ impl Peer {
                 .insert(fid, IncomingFragments { parts: HashMap::new(), total, total_size: 0, channel_id: ch });
         }
         let Some(inc) = self.holded.get_mut(&fid) else { return };
-        let part = pk::fragment_part(&p);
+        let part = pk::fragment_part(p);
         if part >= inc.total || total != inc.total || inc.parts.contains_key(&part) || ch != inc.channel_id {
             tracing::debug!("Invalid fragment packet");
             return;
         }
         inc.total_size += p.len() - 10;
-        inc.parts.insert(part, p);
+        inc.parts.insert(part, p.to_vec());
+        self.incomplete += p.len() + PART;
         if inc.parts.len() != inc.total as usize {
+            if self.incomplete > MOST_INCOMPLETE {
+                self.holded.clear();
+                self.incomplete = 0;
+                self.misuse = Some("it sends large messages and never ends them");
+            }
             return;
         }
         let Some(mut inc) = self.holded.remove(&fid) else { return };
+        self.incomplete -= inc.total_size + (10 + PART) * inc.parts.len();
         let mut data = Vec::with_capacity(inc.total_size);
         for i in 0..inc.total {
             if let Some(f) = inc.parts.remove(&i) {
@@ -419,17 +469,25 @@ impl Peer {
                 now,
                 mtu: self.mtu,
                 resend_delay: Duration::from_secs_f32(self.resend_delay / 1000.0),
+                jammed: self.jammed,
+                due: self.due,
+                stuck: false,
                 send: &mut send,
                 recv: &mut recv,
             };
-            f(self, &mut io)
+            let r = f(self, &mut io);
+            self.due = io.due;
+            if io.stuck {
+                self.misuse = Some("it does not confirm what it gets");
+            }
+            r
         };
         for p in send {
             self.send_user_data(p);
         }
         for r in recv {
             match r {
-                Received::Reliable(m, p) => self.add_reliable(m, p),
+                Received::Reliable(m, p) => self.add_reliable(m, &p),
                 Received::Sequenced(ch, m, d) => self.inbox.push(Delivery { channel: ch, method: m, data: d }),
             }
         }
@@ -437,34 +495,37 @@ impl Peer {
     }
 
     /// `NetPeer.ProcessChanneled`.
-    fn process_channeled(&mut self, p: Vec<u8>, now: Instant) {
-        let idx = pk::channel_id(&p);
+    fn process_channeled(&mut self, p: &[u8], now: Instant) {
+        let idx = pk::channel_id(p);
         if idx as usize >= self.channels.len() {
             return;
         }
-        if self.channels[idx as usize].is_none() && pk::property(&p) == PacketProperty::Ack as u8 {
+        if self.channels[idx as usize].is_none() && pk::property(p) == PacketProperty::Ack as u8 {
             return;
         }
         let requeue = self.io_call(now, |s, io| s.channel(idx).process_packet(p, io));
         if requeue {
+            // There is something to acknowledge.
+            self.due = self.due.min(now + ACK_DELAY);
             self.queue_channel(idx);
         }
     }
 
-    fn process_mtu(&mut self, mut p: Vec<u8>, cfg: &PeerConfig) {
+    fn process_mtu(&mut self, p: &[u8], cfg: &PeerConfig) {
         if p.len() < POSSIBLE_MTU[0] {
             return;
         }
-        let rmtu = pk::read_i32(&p, 1);
-        let emtu = pk::read_i32(&p, p.len() - 4);
+        let rmtu = pk::read_i32(p, 1);
+        let emtu = pk::read_i32(p, p.len() - 4);
         if rmtu as usize != p.len() || rmtu != emtu || rmtu as usize > POSSIBLE_MTU[5] {
-            tracing::error!("[MTU] Broken packet. RMTU {rmtu}, EMTU {emtu}, PSIZE {}", p.len());
+            tracing::debug!("[MTU] Broken packet. RMTU {rmtu}, EMTU {emtu}, PSIZE {}", p.len());
             return;
         }
-        if pk::property(&p) == PacketProperty::MtuCheck as u8 {
+        if pk::property(p) == PacketProperty::MtuCheck as u8 {
             self.mtu_check_attempts = 0;
-            pk::set_property(&mut p, PacketProperty::MtuOk);
-            self.outbox.push(p);
+            let mut answer = p.to_vec();
+            pk::set_property(&mut answer, PacketProperty::MtuOk);
+            self.outbox.push(answer);
         } else if rmtu as usize > self.mtu
             && !self.finish_mtu
             && self.mtu_idx + 1 < POSSIBLE_MTU.len()
@@ -505,25 +566,30 @@ impl Peer {
     }
 
     /// `LiteNetPeer.ProcessPacket` (for packets of a known peer that aren't handled by the manager).
-    pub fn process_packet(&mut self, p: Vec<u8>, now: Instant, cfg: &PeerConfig) {
+    pub fn process_packet(&mut self, p: &[u8], now: Instant, cfg: &PeerConfig) {
         self.process_packet_inner(p, now, cfg, false);
+        self.outbox.extend(self.pong.take());
     }
 
-    fn process_packet_inner(&mut self, p: Vec<u8>, now: Instant, cfg: &PeerConfig, in_merged: bool) {
+    fn process_packet_inner(&mut self, p: &[u8], now: Instant, cfg: &PeerConfig, in_merged: bool) {
         if self.state == ConnectionState::Disconnected {
             return;
         }
-        if pk::property(&p) == PacketProperty::ShutdownOk as u8 {
+        if pk::property(p) == PacketProperty::ShutdownOk as u8 {
             if self.state == ConnectionState::ShutdownRequested {
                 self.state = ConnectionState::Disconnected;
             }
             return;
         }
-        if pk::connection_number(&p) != self.connect_num {
+        // Nobody listens to one that has to leave.
+        if self.state != ConnectionState::Connected {
+            return;
+        }
+        if pk::connection_number(p) != self.connect_num {
             return;
         }
         self.time_since_last_packet = 0.0;
-        let Some(prop) = PacketProperty::from_u8(pk::property(&p)) else { return };
+        let Some(prop) = PacketProperty::from_u8(pk::property(p)) else { return };
         match prop {
             // LiteNetLib never nests Merged; refusing it bounds recursion to one level.
             PacketProperty::Merged if in_merged => {}
@@ -541,8 +607,8 @@ impl Peer {
                     if p.len() - pos < n {
                         break;
                     }
-                    let sub = p[pos..pos + n].to_vec();
-                    if !pk::verify(&sub) {
+                    let sub = &p[pos..pos + n];
+                    if !pk::verify(sub) {
                         break;
                     }
                     pos += n;
@@ -550,20 +616,20 @@ impl Peer {
                 }
             }
             PacketProperty::Ping => {
-                if relative_sequence(pk::sequence(&p) as i32, self.pong_seq as i32) > 0 {
-                    self.pong_seq = pk::sequence(&p);
+                if relative_sequence(pk::sequence(p) as i32, self.pong_seq as i32) > 0 {
+                    self.pong_seq = pk::sequence(p);
                     let mut pong = pk::new_packet(PacketProperty::Pong, 0);
                     pk::set_connection_number(&mut pong, self.connect_num);
                     pk::set_sequence(&mut pong, self.pong_seq);
                     pong[3..11].copy_from_slice(&time::utc_ticks().to_le_bytes());
-                    self.outbox.push(pong);
+                    self.pong = Some(pong);
                 }
             }
             PacketProperty::Pong => {
-                if pk::sequence(&p) == self.ping_seq {
+                if pk::sequence(p) == self.ping_seq {
                     if let Some(t) = self.ping_started.take() {
                         let ms = now.duration_since(t).as_millis() as i32;
-                        self.remote_time_delta = pk::read_i64(&p, 3)
+                        self.remote_time_delta = pk::read_i64(p, 3)
                             .wrapping_add((ms as i64).wrapping_mul(5_000))
                             .wrapping_sub(time::utc_ticks());
                         self.update_rtt(ms);
@@ -577,7 +643,7 @@ impl Peer {
                 self.inbox.push(Delivery { channel: 0, method: DeliveryMethod::Unreliable, data: p[1..].to_vec() })
             }
             PacketProperty::MtuCheck | PacketProperty::MtuOk => self.process_mtu(p, cfg),
-            other => tracing::error!("Error! Unexpected packet type: {other:?}"),
+            other => tracing::debug!("Error! Unexpected packet type: {other:?}"),
         }
     }
 
@@ -611,8 +677,10 @@ impl Peer {
         self.merge_count = 0;
     }
 
-    /// `LiteNetPeer.Update` (delta in milliseconds).
-    pub fn update(&mut self, dt: f32, now: Instant, disconnect_timeout: f32, ping_interval: f32) -> UpdateAction {
+    /// `LiteNetPeer.Update` (intervals in milliseconds).
+    pub fn update(&mut self, now: Instant, disconnect_timeout: f32, ping_interval: f32) -> UpdateAction {
+        let dt = now.duration_since(std::mem::replace(&mut self.updated, now)).as_secs_f32() * 1000.;
+        self.due = now + REST;
         self.time_since_last_packet += dt;
         match self.state {
             ConnectionState::Connected => {

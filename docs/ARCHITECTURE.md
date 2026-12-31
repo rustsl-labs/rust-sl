@@ -42,6 +42,30 @@ calls and answers cross the border encoded with `postcard`.
 `tools/plugin-events.py` runs the tests of `sl-game` with a plugin that listens to everything, and
 then cancels every event in turn to see that what comes after it does not happen.
 
+## What a frame leaves out
+
+With 100 players there are 9,900 pairs of somebody who looks and somebody who is looked at, and some
+thousand objects, sixty times a second. Most of that did not change since the last frame, and a frame
+spends as little as possible on it:
+
+- **Things at rest.** Doors and lockers are in `Sleepers` (`sl-game/src/sleepers.rs`). One that has
+  nothing left to do sleeps until somebody borrows it to change it, with `list[i]`. `quiet` is for the
+  update itself, which decides at its end who comes to rest. `Touched` (`touched.rs`) counts how
+  often its value may have been changed, so whoever depends on it can tell whether to look again.
+  Pickups and ragdolls are in one.
+- **Players who see each other.** `movement.rs` compares a viewer with the whole `Crowd` at once, in
+  lists the compiler turns into vector instructions, and goes on with those about whom there is news.
+- **Moves.** `sl-physics` tells every controller in which boxes static shapes changed. Only what is near
+  a player makes PhysX collect his surroundings again.
+- **Objects.** `EntityStore::changed` names the objects with changes, and `Server` asks no others.
+- **Messages.** Everything of a frame leaves at its end, with `NetHandle::end_frame`, in as few datagrams
+  as it fits in. The thread of the game does that itself. Another one only takes over when it is late.
+- **First times.** `sl_game::prepare` reads and cooks in the background, right after the start, what a
+  frame would otherwise have to wait for.
+
+[`tools/rounds`](../tools/rounds) plays rounds that can be repeated and shows whether a change to any of
+this changes what the players get.
+
 ## Protocol reference
 
 ### LiteNetLib

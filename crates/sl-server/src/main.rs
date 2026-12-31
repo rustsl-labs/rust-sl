@@ -29,8 +29,20 @@ use tracing::{error, info, warn};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
+/// The part of the wait for the next frame that is precise.
+const PRECISE_WAIT: Duration = Duration::from_millis(25);
+
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+fn main() {
+    // Before there is another thread or much memory.
+    sl_netlib::small_pages();
+    run();
+}
 #[tokio::main]
-async fn main() {
+async fn run() {
+    sl_netlib::precise_timers();
     let process_start = Instant::now();
     let filter = tracing_subscriber::EnvFilter::builder()
         .with_default_directive(tracing::Level::INFO.into())
@@ -160,7 +172,9 @@ async fn main() {
         _ => world,
     };
     let mut world = world;
-    sl_game::prepare_physics();
+    if let Err(e) = std::thread::Builder::new().name("preparing".into()).spawn(sl_game::prepare) {
+        warn!("Nothing is prepared ahead: {e}");
+    }
     if query.is_some() {
         world.start_query();
     }
@@ -198,6 +212,7 @@ async fn main() {
     app.game.set_bootup_time(process_start.elapsed().as_secs_f32());
     localadmin::add_code(localadmin::code::ROUND_RESTART);
     info!("Dedicated host spawned (netId={host}). Waiting for players...");
+    app.game.waiting_for_players(&mut srv);
     // Without LocalAdmin, commands come from the standard input.
     if args.console_port.is_none() {
         std::thread::Builder::new()
@@ -278,8 +293,10 @@ async fn main() {
             match event {
                 query::Event::Connected { key, id } => app.game.query_connected(key, id),
                 query::Event::Authenticated { key, id, rights } => app.game.query_authenticated(key, id, rights),
-                query::Event::Command { line, .. } if line.len() > 1 && line.starts_with('!') => {
-                    info!("{}", server_list.command(&line));
+                query::Event::Command { key, line } if line.len() > 1 && line.starts_with('!') => {
+                    if app.game.query_may_use_console(key) {
+                        info!("{}", server_list.command(&line));
+                    }
                 }
                 query::Event::Command { key, line } => app.game.query_command(&mut srv, key, &line),
                 query::Event::Closed { key } => app.game.query_closed(key),
@@ -460,14 +477,23 @@ async fn main() {
         if next < now {
             next = now;
         }
-        tokio::select! {
-            _ = tokio::time::sleep_until(next.into()) => {}
-            _ = &mut shutdown => break,
-            _ = console_exited.notified() => {
+        // The timer of the runtime is up to a millisecond late. A frame of this server takes about as long, so the thread
+        // waits for the rest itself. Nothing else runs on it.
+        let coarse = next.checked_sub(PRECISE_WAIT).filter(|t| *t > now).unwrap_or(now);
+        let exits = tokio::select! {
+            biased;
+            _ = &mut shutdown => Some(false),
+            _ = console_exited.notified() => Some(true),
+            _ = tokio::time::sleep_until(coarse.into()), if coarse > now => None,
+            _ = std::future::ready(()), if coarse <= now => None,
+        };
+        if let Some(console) = exits {
+            if console {
                 app.game.broadcast_shutdown(&mut srv);
-                break;
             }
+            break;
         }
+        net.wait_until(next);
     }
 
     info!("Shutting down...");

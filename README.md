@@ -290,8 +290,8 @@ Confirmed protocol details are in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)
 ## Building from source
 
 Requires stable Rust and a C++ compiler (MSVC on Windows). `sl-physics` builds PhysX 4.1.1
-from source, with [two small changes](vendor/physx-sys/RUST-SL.md) to move players like
-Unity's 4.1.2 does. The map colliders in `data/geometry.bin` are embedded
+from source, with [some changes](vendor/physx-sys/RUST-SL.md) to move players like
+Unity's 4.1.2 does, and in less time. The map colliders in `data/geometry.bin` are embedded
 in the executable.
 
 ```sh

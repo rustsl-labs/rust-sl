@@ -1,8 +1,7 @@
 //! LiteNetLib reimplementation (protocol id 13, as embedded in `LiteNetLib4Mirror.dll` 1.2.8).
 //!
-//! Server-side only. Single-task actor design: one tokio task owns the UDP socket and every
-//! peer's state, so there are no locks on the hot path. The application talks to it through
-//! [`NetHandle`] (commands in) and an [`NetEvent`] receiver (events out).
+//! Server-side only. One [`NetManager`] owns the UDP sockets and every peer's state. The application talks to it
+//! through [`NetHandle`] (commands in) and an [`NetEvent`] receiver (events out).
 
 pub mod a2s;
 pub mod channel;
@@ -10,6 +9,7 @@ pub mod data;
 pub mod manager;
 pub mod packet;
 pub mod peer;
+mod socket;
 pub mod time;
 
 pub use data::{NetDataReader, NetDataWriter};
@@ -38,4 +38,28 @@ pub mod consts {
 pub fn relative_sequence(number: i32, expected: i32) -> i32 {
     (number - expected + consts::MAX_SEQUENCE + consts::HALF_MAX_SEQUENCE) % consts::MAX_SEQUENCE
         - consts::HALF_MAX_SEQUENCE
+}
+
+/// Keeps the system from giving the process huge pages. The allocator asks for them, but the server is no faster with them and
+/// takes a third more memory.
+pub fn small_pages() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: only sets how the kernel backs memory that is touched from now on.
+    unsafe {
+        libc::prctl(libc::PR_SET_THP_DISABLE, 1_usize, 0_usize, 0_usize, 0_usize);
+    }
+}
+
+/// Makes the system wake the calling thread when it asked for it instead of when it suits the system.
+pub fn precise_timers() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: only sets how much later than asked for the thread may wake up, in nanoseconds.
+    unsafe {
+        libc::prctl(libc::PR_SET_TIMERSLACK, 1_usize);
+    }
+    #[cfg(windows)]
+    // SAFETY: only sets the resolution of the timers of the process, in milliseconds.
+    unsafe {
+        windows_sys::Win32::Media::timeBeginPeriod(1);
+    }
 }

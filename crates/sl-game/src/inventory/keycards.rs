@@ -82,6 +82,9 @@ enum Detail {
     PredefinedWear,
     TranslatedLabel,
 }
+pub(super) fn prepare() {
+    assets();
+}
 fn assets() -> &'static Assets {
     static DATA: OnceLock<Assets> = OnceLock::new();
     DATA.get_or_init(|| {
@@ -133,7 +136,7 @@ impl Database {
         let words = &assets().words[&id];
         let (order, next) = self.words.entry(id).or_insert_with(|| {
             let mut order: Vec<_> = (0..words.len()).collect();
-            order.shuffle(&mut rand::thread_rng());
+            order.shuffle(&mut crate::chance::Chance);
             (order, 0)
         });
         let word = &words[order[*next]];
@@ -308,7 +311,7 @@ impl World {
                         .find(|(r, _)| r.contains(&role))
                         .map_or(*fallback, |r| r.1);
                     if let Some(id) = prefix {
-                        let prefix = assets().words[&id].choose(&mut rand::thread_rng()).unwrap();
+                        let prefix = assets().words[&id].choose(&mut crate::chance::Chance).unwrap();
                         payload
                             .write_string(Some(&format!("{prefix} {name}")))
                             .unwrap();
@@ -329,7 +332,7 @@ impl World {
                             .unwrap_or_default();
                         number(user, synced, *length)
                     } else {
-                        (rand::random::<f64>() * 18446744073709551616.) as u64
+                        (crate::chance::random::<f64>() * 18446744073709551616.) as u64
                     };
                     let count = self.inventory.cards.duplicates.entry(value).or_default();
                     payload.write_u64(value);
@@ -357,7 +360,7 @@ impl World {
             }
         }
         let mut w = NetworkWriter::new();
-        w.write_u16(message_id(MESSAGE));
+        w.write_u16(const { message_id(MESSAGE) });
         w.write_u16(serial);
         w.write_array_segment(payload.as_slice()).unwrap();
         self.inventory

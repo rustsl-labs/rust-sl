@@ -1275,7 +1275,7 @@ impl World {
         self.movement.den.simulators.push(Simulator { attacker, victim, serial, fate: 0, ragdoll: 0, footprint, physics: Some(Default::default()) });
         self.set_fate(srv, self.movement.den.simulators.len() - 1, fate::DRAGGED_ALIVE);
         let mut w = NetworkWriter::new();
-        w.write_u16(message_id(SPAWN_MESSAGE));
+        w.write_u16(const { message_id(SPAWN_MESSAGE) });
         w.write_u32(attacker);
         w.write_u32(victim);
         w.write_u16(serial);
@@ -1289,7 +1289,7 @@ impl World {
         }
         sim.fate = fate;
         let mut w = NetworkWriter::new();
-        w.write_u16(message_id(FATE_MESSAGE));
+        w.write_u16(const { message_id(FATE_MESSAGE) });
         w.write_u16(sim.serial);
         w.write_u8(fate);
         if fate >= fate::DRAGGED_DEAD {
@@ -1378,7 +1378,7 @@ impl World {
     pub(crate) fn sync_simulators(&self, srv: &mut Server, conn: ConnId) {
         let sims = &self.movement.den.simulators;
         let mut w = NetworkWriter::new();
-        w.write_u16(message_id(JOIN_MESSAGE));
+        w.write_u16(const { message_id(JOIN_MESSAGE) });
         w.write_u16(sims.len() as u16);
         for sim in sims {
             w.write_u16(sim.serial);

@@ -120,7 +120,7 @@ impl ServerHost for Access<'_> {
             return;
         }
         let mut w = NetworkWriter::with_capacity(frame.len() + 5);
-        w.write_u16(message_id(AUDIO));
+        w.write_u16(const { message_id(AUDIO) });
         w.write_u8(controller);
         w.write_u16(frame.len() as u16);
         w.write_bytes(frame);

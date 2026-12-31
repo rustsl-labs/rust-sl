@@ -4,7 +4,7 @@
 //! game update, then `late_update` (`NetworkLateUpdate`: broadcast + flush at `sendInterval`).
 use crate::connection::{Connection, PING_INTERVAL};
 use crate::identity::{Identity, Visibility};
-use crate::{ConnId, CHANNELS, RELIABLE, UNRELIABLE};
+use crate::{ConnId, IdMap, CHANNELS, RELIABLE, UNRELIABLE};
 use sl_mirror::batching::max_message_overhead;
 use sl_mirror::compression::{compress_var_uint, decompress_var_uint};
 use sl_mirror::messages::*;
@@ -19,6 +19,10 @@ use tracing::{debug, error, warn};
 pub trait EntityStore {
     /// Install component state before the first observer receives its spawn.
     fn on_spawned(&mut self, _identity: &Identity) {}
+    /// Fills in the ids of all objects that may have changes, in any order, or returns false if the store does not know.
+    fn changed(&mut self, _ids: &mut Vec<u32>) -> bool {
+        false
+    }
     /// `syncVarDirtyBits | syncObjectDirtyBits != 0`.
     fn has_changes(&self, net_id: u32, component: usize) -> bool;
     /// `OnSerialize(writer, initialState)` body, without the safety byte.
@@ -93,6 +97,9 @@ impl Default for ServerConfig {
     }
 }
 
+/// How much earlier than due a frame may send, in seconds.
+const SEND_SLACK: f64 = 0.003;
+
 /// Caps for batches buffered while `isLoadingScene` (C# buffers without limit).
 const MAX_PENDING_BATCHES: usize = 4096;
 const MAX_PENDING_BYTES: usize = 8 * 1024 * 1024;
@@ -118,12 +125,14 @@ pub struct Server {
     now: f64,
     frame: u64,
     last_send_time: f64,
-    connections: BTreeMap<ConnId, Connection>,
+    connections: IdMap<ConnId, Connection>,
     pending: BTreeMap<ConnId, std::collections::VecDeque<PendingBatch>>,
-    spawned: BTreeMap<u32, Identity>,
+    spawned: IdMap<u32, Identity>,
     next_net_id: u32,
     /// Given to the next spawn instead of a new id.
     reserved_net_id: Option<u32>,
+    /// Reused by `serialize_changes`.
+    changed: Vec<u32>,
     /// `DummyNetworkConnection._idGenerator` (static, counts down from 65535).
     next_dummy_id: ConnId,
     /// Registered handler ids -> `requireAuthentication`.
@@ -136,6 +145,12 @@ pub struct Server {
     pub actual_tick_rate: i32,
     tick_counter: i32,
     tick_start: f64,
+    /// The time a repeatable test sets.
+    #[cfg(feature = "test-support")]
+    pub virtual_time: Option<f64>,
+    /// Every batch handed to the transport, if a test wants to see them.
+    #[cfg(feature = "test-support")]
+    pub tap: Option<Vec<(ConnId, u8, Vec<u8>)>>,
 }
 
 /// `(uint)(1 << i)`: the C# int shift masks the count to 5 bits.
@@ -172,11 +187,12 @@ impl Server {
             now: 0.0,
             frame: 0,
             last_send_time: 0.0,
-            connections: BTreeMap::new(),
+            connections: IdMap::default(),
             pending: BTreeMap::new(),
-            spawned: BTreeMap::new(),
+            spawned: IdMap::default(),
             next_net_id: 1,
             reserved_net_id: None,
+            changed: Vec::new(),
             next_dummy_id: 65535,
             handlers: std::collections::HashMap::new(),
             is_loading_scene: false,
@@ -184,6 +200,10 @@ impl Server {
             actual_tick_rate: 0,
             tick_counter: 0,
             tick_start: 0.0,
+            #[cfg(feature = "test-support")]
+            virtual_time: None,
+            #[cfg(feature = "test-support")]
+            tap: None,
         }
     }
 
@@ -206,10 +226,15 @@ impl Server {
         1.0 / self.cfg.tick_rate.max(1) as f64
     }
 
-    /// Start of a Unity frame: advance time and frame counter.
+    /// Start of a Unity frame: advance time and frame counter, and let the transport turn what has arrived into events.
     pub fn begin_frame(&mut self) {
+        self.net.begin_frame();
         self.frame += 1;
         self.now = self.start.elapsed().as_secs_f64();
+        #[cfg(feature = "test-support")]
+        if let Some(time) = self.virtual_time {
+            self.now = time;
+        }
     }
 
     /// `RegisterHandler<T>`: messages with ids not registered here (or built in) disconnect.
@@ -325,11 +350,17 @@ impl Server {
     /// `OnTransportData(peer.Id + 1, data, -1)`.
     pub fn on_transport_data<A: App + ?Sized>(&mut self, peer: PeerId, data: Vec<u8>, app: &mut A) {
         let Some(id) = peer.checked_add(1) else { return };
-        let Some(c) = self.connections.get(&id) else {
-            error!("HandleData Unknown connectionId:{id}");
+        let now = self.now;
+        let Some(c) = self.connections.get_mut(&id) else {
+            debug!("HandleData Unknown connectionId:{id}");
             return;
         };
         if c.disconnecting {
+            return;
+        }
+        if !c.allowance.take(now, 0, data.len()) {
+            warn!("connection({id}) sends more than any client would. Disconnecting.");
+            self.disconnect(id);
             return;
         }
         // Unbatcher.AddBatch
@@ -401,7 +432,7 @@ impl Server {
                 };
                 let start = batch.pos + r.position();
                 if batch.data.len() - start < len {
-                    warn!("Unbatcher: message size {len} exceeds batch remaining; dropping batch from {id}");
+                    debug!("Unbatcher: message size {len} exceeds batch remaining; dropping batch from {id}");
                     break;
                 }
                 batch.pos = start + len;
@@ -413,6 +444,11 @@ impl Server {
                 }
                 let Some(c) = self.connections.get_mut(&id) else { return };
                 if c.disconnecting {
+                    return;
+                }
+                if !c.allowance.take(self.now, 1, 0) {
+                    warn!("connection({id}) sends more messages than any client would. Disconnecting.");
+                    self.disconnect(id);
                     return;
                 }
                 c.remote_time_stamp = batch.timestamp;
@@ -470,7 +506,7 @@ impl Server {
             app.on_ready(self, conn);
         } else if id == AddPlayerMessage::id() {
             if self.connections.get(&conn).is_some_and(|c| c.identity.is_some()) {
-                error!("There is already a player for this connection.");
+                debug!("There is already a player for this connection.");
             } else {
                 app.on_add_player(self, conn);
             }
@@ -503,11 +539,11 @@ impl Server {
             return;
         };
         if app.command_requires_authority(m.function_hash) && identity.owner != Some(conn) {
-            warn!("Command for object without authority [netId={}]", m.net_id);
+            debug!("Command for object without authority [netId={}]", m.net_id);
             return;
         }
         if m.component_index as usize >= identity.components.len() {
-            warn!("Component [{}] not found for [netId={}]", m.component_index, m.net_id);
+            debug!("Component [{}] not found for [netId={}]", m.component_index, m.net_id);
             return;
         }
         app.on_command(self, conn, m.net_id, m.component_index, m.function_hash, m.payload.unwrap_or(&[]));
@@ -516,7 +552,7 @@ impl Server {
     fn on_entity_state_message<A: App + ?Sized>(&mut self, conn: ConnId, m: EntityStateMessage<'_>, app: &mut A) {
         let Some(identity) = self.spawned.get(&m.net_id) else { return };
         if identity.owner != Some(conn) {
-            warn!("EntityStateMessage from connection({conn}) for {} without authority.", m.net_id);
+            debug!("EntityStateMessage from connection({conn}) for {} without authority.", m.net_id);
             return;
         }
         let components: Vec<sl_mirror::sync::Component> = identity
@@ -708,7 +744,7 @@ impl Server {
 
     // ---- identities ----------------------------------------------------------------------
 
-    pub fn spawned(&self) -> &BTreeMap<u32, Identity> {
+    pub fn spawned(&self) -> &IdMap<u32, Identity> {
         &self.spawned
     }
 
@@ -955,6 +991,11 @@ impl Server {
             let idx = channel_index(RELIABLE);
             if let Some(mut before) = c.batches[idx].replace(reloaded) {
                 while let Some(batch) = before.next_batch() {
+                    #[cfg(feature = "test-support")]
+                    if let Some(tap) = &mut self.tap {
+                        tap.push((conn, idx as u8, batch.to_vec()));
+                        continue;
+                    }
                     self.net.send(c.peer, idx as u8, CHANNELS[idx], batch);
                 }
             }
@@ -1117,9 +1158,13 @@ impl Server {
     /// `NetworkServer.NetworkLateUpdate`.
     pub fn late_update<E: EntityStore + ?Sized>(&mut self, store: &mut E) {
         let interval = self.send_interval();
-        if self.now >= self.last_send_time + interval {
-            self.last_send_time = (self.now / interval).floor() * interval;
+        // Mirror's AccurateInterval cuts time into pieces and sends once in each. With as many frames as sends, those that
+        // begin right between two pieces fall into the wrong one now and then, and the clients get nothing for two frames.
+        let due = self.last_send_time + interval;
+        if self.now >= due - (interval * 0.25).min(SEND_SLACK) {
+            self.last_send_time = due.max(self.now - interval);
             self.broadcast(store);
+            self.net.end_frame();
         }
         self.tick_counter += 1;
         if self.now >= self.tick_start + 1.0 {
@@ -1145,11 +1190,11 @@ impl Server {
             }
         }
         let changes = self.serialize_changes(&ready, store);
+        for &id in &ready {
+            self.send(id, &TimeSnapshotMessage, UNRELIABLE);
+        }
+        self.broadcast_changes(&ready, &changes);
         for id in ids {
-            if ready.binary_search(&id).is_ok() {
-                self.send(id, &TimeSnapshotMessage, UNRELIABLE);
-                self.broadcast_to_connection(id, &changes);
-            }
             self.update_connection(id);
         }
     }
@@ -1159,7 +1204,16 @@ impl Server {
         let now = self.now;
         let (mut owner_w, mut obs_w) = (NetworkWriter::new(), NetworkWriter::new());
         let mut written = Vec::new();
-        for identity in self.spawned.values_mut() {
+        let mut changed = std::mem::take(&mut self.changed);
+        changed.clear();
+        if store.changed(&mut changed) {
+            changed.sort_unstable();
+        } else {
+            changed.clear();
+            changed.extend(self.spawned.keys());
+        }
+        for id in &changed {
+            let Some(identity) = self.spawned.get_mut(id) else { continue };
             if !identity.observers.iter().any(|o| ready.binary_search(o).is_ok()) {
                 continue;
             }
@@ -1171,6 +1225,7 @@ impl Server {
                 written.push((identity.net_id, identity.owner, of(&owner_w), of(&obs_w)));
             }
         }
+        self.changed = changed;
         let pack = |net_id, payload: Vec<u8>| {
             let msg = EntityStateMessage { net_id, payload: Some(&payload) };
             if payload.is_empty() { None } else { self.pack(&msg, RELIABLE) }
@@ -1186,16 +1241,22 @@ impl Server {
             .collect()
     }
 
-    /// `NetworkServer.BroadcastToConnection`.
-    fn broadcast_to_connection(&mut self, conn: ConnId, changes: &[Change]) {
+    /// `NetworkServer.BroadcastToConnection` for all of them at once. Each gets the changes in the same order as from there.
+    fn broadcast_changes(&mut self, ready: &[ConnId], changes: &[Change]) {
         let now = self.now;
         for change in changes {
-            let bytes = if change.owner == Some(conn) { &change.to_owner } else { &change.to_observers };
-            let Some(bytes) = bytes else { continue };
-            if self.connections.get(&conn).is_some_and(|c| c.observing.contains(&change.net_id)) {
+            let Some(observers) = self.spawned.get_mut(&change.net_id).map(|i| std::mem::take(&mut i.observers)) else {
+                continue;
+            };
+            for &conn in observers.iter().filter(|c| ready.binary_search(c).is_ok()) {
+                let bytes = if change.owner == Some(conn) { &change.to_owner } else { &change.to_observers };
+                let Some(bytes) = bytes else { continue };
                 if let Some(b) = self.outgoing(conn, RELIABLE) {
                     b.add_message(bytes, now);
                 }
+            }
+            if let Some(identity) = self.spawned.get_mut(&change.net_id) {
+                identity.observers = observers;
             }
         }
     }
@@ -1215,6 +1276,11 @@ impl Server {
         for (idx, slot) in c.batches.iter_mut().enumerate() {
             if let Some(b) = slot {
                 while let Some(batch) = b.next_batch() {
+                    #[cfg(feature = "test-support")]
+                    if let Some(tap) = &mut self.tap {
+                        tap.push((conn, idx as u8, batch.to_vec()));
+                        continue;
+                    }
                     self.net.send(c.peer, idx as u8, CHANNELS[idx], batch);
                 }
             }
@@ -1343,8 +1409,8 @@ mod tests {
                 while c.batches[0].as_mut().is_some_and(|b| b.next_batch().is_some()) {}
             }
             let changes = srv.serialize_changes(&[owner, other], store);
+            srv.broadcast_changes(&[owner, other], &changes);
             [owner, other, loading].map(|conn| {
-                srv.broadcast_to_connection(conn, &changes);
                 let batches = srv.connections.get_mut(&conn).unwrap().batches[0].as_mut();
                 // A batch starts with its timestamp, and each message with its size.
                 batches.and_then(|b| b.next_batch()).map(|b| b[8..].to_vec())

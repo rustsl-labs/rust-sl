@@ -1,14 +1,31 @@
 //! The RemoteAdmin override password: `PermissionsHandler.OverrideEnabled` and
 //! `PlayerAuthenticationManager.CmdHandlePasswordAuthentication`.
 use super::*;
-use crate::server_logs::{Module, Type};
+use crate::{server_logs::{Module, Type}, HashMap};
 use hmac::{Hmac, Mac};
 use sha2::Digest;
+use std::time::{Duration, Instant};
 
 /// `_passwordCooldown` after every attempt, in seconds.
 const COOLDOWN: f32 = 1.8;
 /// More failures than this block the player until RemoteAdmin access is granted.
 const ATTEMPTS: u32 = 2;
+/// Whoever connects again gets new attempts, but only so many in this time.
+const GUESSES: u32 = 9;
+const GUESS_TIME: Duration = Duration::from_secs(15 * 60);
+
+/// Wrong passwords by the user ID or, without one that can be trusted, by the address.
+#[derive(Default)]
+pub(crate) struct Guesses(HashMap<String, (u32, Instant)>);
+impl Guesses {
+    fn too_many(&mut self, who: &str) -> bool {
+        self.0.retain(|_, (_, first)| first.elapsed() < GUESS_TIME);
+        self.0.get(who).is_some_and(|(count, _)| *count >= GUESSES)
+    }
+    fn wrong(&mut self, who: String) {
+        self.0.entry(who).or_insert((0, Instant::now())).0 += 1;
+    }
+}
 
 /// The parameters of `CmdHandlePasswordAuthentication`.
 pub struct Login {
@@ -103,6 +120,15 @@ impl World {
             };
             key
         };
+        let who = if online {
+            self.sessions[&n].user.clone()
+        } else {
+            srv.connection(conn).map(|c| c.address())
+        }
+        .unwrap_or_default();
+        if self.guesses.too_many(&who) {
+            return self.game_console(srv, n, "Too many wrong passwords. Try again later.", "red");
+        }
         let server_salt = self
             .host
             .and_then(|host| self.get::<EncryptedChannelManager>(host, 8))
@@ -111,6 +137,7 @@ impl World {
         let key = derive(&self.permissions.override_password, &server_salt, &salt);
         if mac(&key, &signed).verify_slice(&signature).is_err() {
             self.sessions.get_mut(&n).unwrap().password_attempts += 1;
+            self.guesses.wrong(who);
             let text = format!("{} attempted to use an invalid RemoteAdmin override password.", self.logged_name(n));
             tracing::warn!("{text}");
             self.log(Module::Permissions, Type::ConnectionUpdate, &text);
@@ -149,8 +176,10 @@ impl World {
         tracing::warn!("{text}");
         self.log(Module::Permissions, Type::ConnectionUpdate, &text);
         self.sessions.get_mut(&n).unwrap().group_override = Some(role);
-        self.local_group(srv, n, false);
-        self.finalize_group(srv, n);
+        if self.local_group(srv, n, false, false).0 {
+            self.finalize_group(srv, n);
+            self.tell_group(srv, n);
+        }
     }
 }
 
@@ -229,5 +258,26 @@ mod tests {
         }
         let s = &l.world.sessions[&n];
         assert_eq!((s.password_attempts, s.permissions), (3, 0));
+    }
+
+    #[tokio::test]
+    async fn connecting_again_does_not_help_guessing() {
+        let (mut l, n) = lobby().await;
+        let client = Challenge::new();
+        let again = |l: &mut Lobby, password: &str| {
+            let s = l.world.sessions.get_mut(&n).unwrap();
+            (s.password_cooldown, s.password_attempts) = (0., 0);
+            login(l, n, password, &client);
+            l.world.sessions[&n].permissions != 0
+        };
+        for _ in 0..GUESSES {
+            assert!(!again(&mut l, "Wrong-Horse1"));
+        }
+        assert!(!again(&mut l, PASSWORD));
+        assert_eq!(l.world.guesses.0.values().map(|g| g.0).collect::<Vec<_>>(), [GUESSES]);
+        // Others are not affected, and neither is he after a while.
+        assert!(!l.world.guesses.too_many("192.0.2.77"));
+        l.world.guesses = Guesses::default();
+        assert!(again(&mut l, PASSWORD));
     }
 }

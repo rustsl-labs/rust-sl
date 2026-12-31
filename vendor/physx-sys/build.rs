@@ -639,4 +639,6 @@ fn main() {
 
     // TODO: use the cloned git revision number instead
     println!("cargo:rerun-if-changed=PhysX/physx/include/PxPhysicsVersion.h");
+    // rust-sl: this folder is not as it came.
+    println!("cargo:rerun-if-changed=PhysX/physx/source/physxcharacterkinematic/src");
 }

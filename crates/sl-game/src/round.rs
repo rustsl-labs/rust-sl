@@ -380,7 +380,7 @@ impl World {
     }
     /// `ServerShutdown.Shutdown`.
     pub fn broadcast_shutdown(&self, srv: &mut Server) {
-        self.send_to_ready(srv, &sl_mirror::message_id("ServerShutdown+ServerShutdownMessage").to_le_bytes());
+        self.send_to_ready(srv, &const { sl_mirror::message_id("ServerShutdown+ServerShutdownMessage") }.to_le_bytes());
     }
 
     /// `RoundRestart._bootupTime`: seconds from process start to the first server start,
@@ -441,8 +441,8 @@ impl World {
     /// Init's end: `NetworkRoundStarted = true`, `RpcRoundStarted`.
     pub(crate) fn begin_round(&mut self, srv: &mut Server, host: u32) {
         self.metrics_round_started();
-        self.assign_roles(srv);
         self.edit::<CharacterClassManager>(host, 1, 4).started = true;
+        self.assign_roles(srv);
         srv.send_rpc(
             host,
             1,
@@ -815,8 +815,13 @@ impl World {
         // FinishLoadScene spawns the scene objects; the host player is added again.
         self.spawn_host(srv);
         info!("Waiting for players...");
-        tell!(self, srv, WaitingForPlayers {});
+        self.waiting_for_players(srv);
         self.round.events.push(RoundEvent::Restarted);
+    }
+
+    /// Everything is there, and players can join.
+    pub fn waiting_for_players(&mut self, srv: &mut Server) {
+        tell!(self, srv, WaitingForPlayers {});
     }
 
     /// Run one round command. `remote_admin` selects RemoteAdminCommandHandler over

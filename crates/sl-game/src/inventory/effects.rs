@@ -20,6 +20,7 @@ pub(crate) mod index {
     pub const SCP1853: usize = 0;
     pub const AMNESIA_VISION: usize = 1;
     pub const AMNESIA_ITEMS: usize = 2;
+    pub const ASPHYXIATED: usize = 3;
     pub const SCP1344: usize = 4;
     pub const SCP1344_DETECTED: usize = 5;
     pub const BLEEDING: usize = 6;
@@ -29,6 +30,7 @@ pub(crate) mod index {
     pub const CORRODING: usize = 10;
     pub const POCKET_CORRODING: usize = 11;
     pub const DEAFENED: usize = 12;
+    pub const DECONTAMINATING: usize = 13;
     pub const DISABLED: usize = 14;
     pub const EXHAUSTED: usize = 16;
     pub const FLASHED: usize = 17;
@@ -97,12 +99,17 @@ const COLA: u8 = 3;
 /// CokeBase.ConflictExplosionDelay.
 const EXPLOSION_DELAY: f32 = 0.3;
 /// TickingEffectBase.TimeBetweenTicks from the player prefab.
-const TICKING: [(usize, f32); 10] = [
+const TICKING: [(usize, f32); 15] = [
     (SCP1853, 1.),
+    (ASPHYXIATED, 0.5),
+    (BLEEDING, 5.),
+    (DECONTAMINATING, 1.),
+    (HEMORRHAGE, 0.5),
     (POISONED, 5.),
     (SCP207, 1.),
     (SEVERED_HANDS, 1.),
     (SEVERED_EYES, 1.),
+    (BARBED_WIRE, 1.),
     (ANTI_SCP207, 1.),
     (SPICY, 0.25),
     (PRISMATIC, 1.),
@@ -110,10 +117,11 @@ const TICKING: [(usize, f32); 10] = [
     (SLOW_METABOLISM, 0.1),
 ];
 /// The effects with Enabled/Disabled hooks, in PlayerEffectsController order.
-const HOOKED: [usize; 24] = [
-    SCP1853, AMNESIA_ITEMS, SCP1344, POISONED, SCP207, SEVERED_HANDS, SEVERED_EYES, SCP1509_RESURRECTED, ANTI_SCP207,
-    MARSHMALLOW, SUGAR_RUSH, SPICY, PRISMATIC, METAL, SUGAR_HIGH, SUGAR_CRAVE, ORANGE_CANDY, WHITE_CANDY, SLOW_METABOLISM,
-    CORRODING, TRAUMATIZED, CARDIAC_ARREST, HEXED, SCP956_TARGET,
+const HOOKED: [usize; 32] = [
+    SCP1853, AMNESIA_ITEMS, ASPHYXIATED, SCP1344, BLEEDING, CORRODING, DECONTAMINATING, EXHAUSTED, HEMORRHAGE, POISONED,
+    SCP207, INVISIBLE, SEVERED_HANDS, TRAUMATIZED, CARDIAC_ARREST, SEVERED_EYES, SCP1509_RESURRECTED,
+    ANOMALOUS_REGENERATION, HEXED, BARBED_WIRE, ANTI_SCP207, MARSHMALLOW, SCP956_TARGET, SUGAR_RUSH, SPICY, PRISMATIC,
+    METAL, SUGAR_HIGH, SUGAR_CRAVE, ORANGE_CANDY, WHITE_CANDY, SLOW_METABOLISM,
 ];
 /// Scp1509Resurrected.DamageImmunityTime.
 const RESURRECTED_IMMUNITY: f64 = 3.;
@@ -124,6 +132,12 @@ const ANTI_HEAL: [f32; 3] = [1., 2.5, 5.];
 const SEVERED_DAMAGE: f32 = 10.;
 /// SeveredEyes._damagePerTick.
 const SEVERED_EYES_DAMAGE: f32 = 10.;
+/// Bleeding.minDamage, maxDamage and multPerTick.
+const BLEEDING_DAMAGE: (f32, f32, f32) = (2., 20., 0.5);
+/// Hemorrhage.damagePerTick, while sprinting.
+const HEMORRHAGE_DAMAGE: f32 = 1.;
+/// Asphyxiated.staminaDrainPerTick, in percent, and healthDrainPerTick.
+const ASPHYXIATED_DRAIN: (f32, f32) = (5., 2.);
 /// ItemFlags.Lethal.
 const ITEM_LETHAL: u64 = 1;
 /// DangerStackBase.Duration: an inactive danger keeps counting this long.
@@ -219,6 +233,10 @@ pub(super) struct PlayerEffects {
     explode: HashMap<usize, f32>,
     /// Poisoned.damagePerTick.
     poison: f32,
+    /// Bleeding.damagePerTick.
+    bleeding: f32,
+    /// Decontaminating.numberOfTicks, where nothing is being decontaminated.
+    decontaminated: u32,
     /// AntiScp207._ahpProcess kill code.
     anti_ahp: Option<i32>,
     anti_last_save: Option<f64>,
@@ -425,6 +443,20 @@ impl World {
                 state.anti_ahp = None;
             }
             POISONED => state.poison = 2.,
+            BLEEDING => state.bleeding = BLEEDING_DAMAGE.1,
+            DECONTAMINATING => state.decontaminated = 0,
+            // Exhausted.Enabled.
+            EXHAUSTED => {
+                if let Some(stamina) = self.stats(id).map(|s| s.cur(StatId::Stamina)) {
+                    self.stats_mut(id).set(StatId::Stamina, stamina.min(0.5), now);
+                }
+            }
+            // AnomalousRegeneration.Enabled.
+            ANOMALOUS_REGENERATION => {
+                if let Some((max, _)) = self.role_shield(srv, id) {
+                    self.set_hume(srv, id, max);
+                }
+            }
             // Traumatized.Enabled: nobody left to be traumatized by.
             TRAUMATIZED => {
                 if !self.any_scp106(None) {
@@ -561,7 +593,8 @@ impl World {
         let danger = 1. + dangers.active(now).map(|d| d.1).sum::<f32>();
         let intensity = (danger.clamp(1., 5.) / 0.25) as u8;
         if intensity != self.effect(id, SCP1853) {
-            self.server_set_effect(id, SCP1853, intensity);
+            // Whoever has it for a while keeps it for no longer.
+            self.set_effect_intensity(id, SCP1853, intensity);
         }
     }
 
@@ -637,6 +670,42 @@ use crate::damage::Kind;
                     s.poison = (s.poison * 2.).clamp(2., 20.);
                 }
             }
+            BLEEDING => {
+                let damage = self.inventory.effects.players.get(&id).map_or(0., |s| s.bleeding) * self.rainbow_multiplier(id);
+                self.deal_damage(srv, id, DamageHandler::universal(damage, translations::BLEEDING));
+                self.send_effect_pulse(srv, id, BLEEDING);
+                if let Some(s) = self.inventory.effects.players.get_mut(&id) {
+                    let (min, max, times) = BLEEDING_DAMAGE;
+                    s.bleeding = (s.bleeding * times).clamp(min, max);
+                }
+            }
+            HEMORRHAGE => {
+                if self.motor_state(id) == Some(3) {
+                    let damage = HEMORRHAGE_DAMAGE * self.rainbow_multiplier(id);
+                    self.deal_damage(srv, id, DamageHandler::universal(damage, translations::BLEEDING));
+                }
+            }
+            ASPHYXIATED => {
+                let Some(stamina) = self.stats(id).map(|s| s.cur(StatId::Stamina)) else {
+                    return;
+                };
+                let (drain, damage) = ASPHYXIATED_DRAIN;
+                let left = (stamina - drain * 0.01).clamp(0., 1.);
+                let now = srv.local_time();
+                self.stats_mut(id).set(StatId::Stamina, left, now);
+                if left <= 0. {
+                    let damage = damage * self.rainbow_multiplier(id);
+                    self.deal_damage(srv, id, DamageHandler::universal(damage, translations::ASPHYXIATED));
+                }
+            }
+            BARBED_WIRE => {
+                let max = self.current_role(id).map_or(0., |role| self.max_health(role));
+                if max > 0. {
+                    self.send_effect_pulse(srv, id, BARBED_WIRE);
+                    self.deal_damage(srv, id, DamageHandler::universal(max / 10., translations::BLEEDING));
+                }
+            }
+            DECONTAMINATING => self.decontaminate(srv, id),
             SEVERED_HANDS => {
                 let cur = self.held_serial(id);
                 if cur != 0 {
@@ -649,6 +718,25 @@ use crate::damage::Kind;
             }
             _ => self.holiday_effect_tick(srv, id, index),
         }
+    }
+
+    /// It begins with little again.
+    pub(super) fn calm_bleeding(&mut self, id: u32) {
+        if let Some(s) = self.inventory.effects.players.get_mut(&id) {
+            s.bleeding = BLEEDING_DAMAGE.0;
+        }
+    }
+
+    /// Decontaminating.OnTick for whoever got the effect from an administrator or a plugin.
+    fn decontaminate(&mut self, srv: &mut Server, id: u32) {
+        let max = self.current_role(id).map_or(0., |role| self.max_health(role));
+        if max <= 0. || self.decon_status() == crate::decontamination::ACTIVE {
+            return;
+        }
+        let ticks = &mut self.inventory.effects.players.entry(id).or_default().decontaminated;
+        let damage = max / 10. + 5. * *ticks as f32;
+        *ticks += 1;
+        self.deal_damage(srv, id, DamageHandler::universal(damage, translations::DECONTAMINATION));
     }
 
     /// StatusEffectBase.Update for the item effects of every player.
@@ -721,7 +809,8 @@ use crate::damage::Kind;
                 self.resurrected_limits(id, now);
             }
             for (index, period) in TICKING {
-                if self.effect(id, index) == 0 {
+                // One of this frame starts to count in the next.
+                if cur.get(index).is_none_or(|&v| v == 0) || self.effect(id, index) == 0 {
                     continue;
                 }
                 let Some(left) = self
@@ -782,7 +871,7 @@ use crate::damage::Kind;
         self.stats_mut(id).kill_all_ahp();
         self.server_set_effect(id, ANTI_SCP207, 0);
         let mut w = NetworkWriter::with_capacity(14);
-        w.write_u16(message_id(BREAK));
+        w.write_u16(const { message_id(BREAK) });
         let p = srv.identity(id).map_or([0.; 3], |i| i.position);
         for c in p {
             w.write_f32(c);
@@ -836,6 +925,57 @@ mod tests {
         l.world.server_set_effect(a, VITALITY, 1);
         run(&mut l, 2.);
         assert!((l.world.stats(a).unwrap().cur(StatId::Health) - hp).abs() < 1e-3);
+    }
+
+    #[tokio::test]
+    async fn effects_hurt_like_in_the_game() {
+        let mut l = Lobby::new(1, Default::default()).await;
+        let a = l.players[0];
+        l.set_role(a, RoleTypeId::ClassD);
+        let health = |l: &Lobby| l.world.stats(a).unwrap().cur(StatId::Health);
+        let lost = |l: &mut Lobby, seconds| {
+            let before = health(l);
+            run(l, seconds);
+            ((before - health(l)) * 1000.).round() / 1000.
+        };
+        // 20, 10, 5 after five seconds each.
+        l.world.server_set_effect(a, BLEEDING, 1);
+        assert_eq!([4.9, 0.2, 5., 5.].map(|t| lost(&mut l, t)), [0., 20., 10., 5.]);
+        l.world.server_set_effect(a, RAINBOW_TASTE, 1);
+        assert_eq!(lost(&mut l, 5.), 1.5);
+        l.world.server_set_effect(a, RAINBOW_TASTE, 0);
+        // SCP-500 lets it begin with little again.
+        l.world.server_set_effect(a, BLEEDING, 0);
+        run(&mut l, 0.1);
+        l.world.server_set_effect(a, BLEEDING, 1);
+        run(&mut l, 0.1);
+        l.world.use_medical_item(a, crate::inventory::ItemType::SCP500);
+        assert_eq!((l.world.effect(a, BLEEDING), lost(&mut l, 5.)), (1, 2.));
+        l.world.use_medical_item(a, crate::inventory::ItemType::Medkit);
+        assert_eq!(l.world.effect(a, BLEEDING), 0);
+
+        l.world.stats_mut(a).heal(100.);
+        l.world.server_set_effect(a, HEMORRHAGE, 1);
+        assert_eq!(lost(&mut l, 1.1), 0.);
+        l.world.set_motor_state(a, 3);
+        assert_eq!(lost(&mut l, 1.), 2.);
+        l.world.server_set_effect(a, HEMORRHAGE, 0);
+
+        l.world.server_set_effect(a, BARBED_WIRE, 1);
+        assert_eq!(lost(&mut l, 2.1), 20.);
+        l.world.server_set_effect(a, BARBED_WIRE, 0);
+
+        l.world.stats_mut(a).heal(100.);
+        l.world.server_set_effect(a, DECONTAMINATING, 1);
+        assert_eq!(lost(&mut l, 2.1), 10. + 15.);
+        l.world.server_set_effect(a, DECONTAMINATING, 0);
+
+        l.world.stats_mut(a).heal(100.);
+        l.world.server_set_effect(a, ASPHYXIATED, 1);
+        assert_eq!(lost(&mut l, 5.1), 0.);
+        let stamina = l.world.stats(a).unwrap().cur(StatId::Stamina);
+        assert!((stamina - 0.5).abs() < 1e-3, "{stamina}");
+        assert_eq!(lost(&mut l, 6.), 6.);
     }
 
     #[tokio::test]

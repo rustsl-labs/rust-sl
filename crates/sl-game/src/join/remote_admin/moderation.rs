@@ -202,7 +202,12 @@ impl World {
                 }
                 continue;
             }
-            if let Err(e) = self.ban_player(srv, n, target, seconds, &reason) {
+            if self.auth.verified() && self.sessions.get(&target).is_some_and(|s| s.bypass_bans) {
+                self.kick_player(srv, n, target, &reason);
+                continue;
+            }
+            let told = self.broadcast_ban(srv, target, seconds == 0);
+            if let Err(e) = told.and_then(|()| self.ban_player(srv, n, target, seconds, &reason)) {
                 failures += 1;
                 last_error = format!("Error occured during banning: {e}");
             }
@@ -239,9 +244,7 @@ impl World {
             let reason = "You have been Globally Banned.";
             let issuer = self.sender_name(Some(n));
             let address = peer.address();
-            self.bans()?
-                .issue(BanType::Ip, &address, &name, &issuer, reason, u32::MAX)
-                .map_err(|e| e.to_string())?;
+            self.issue_ban(srv, BanKind::Ip, &address, (&name, &issuer), reason, u32::MAX).map_err(|e| e.to_string())?;
         }
         srv.kick(conn, &String::from_utf8_lossy(&text));
         Ok(format!("Done! Globally banned and kicked {target}."))
@@ -257,7 +260,7 @@ impl World {
         reason: &str,
         seconds: u32,
     ) -> std::io::Result<()> {
-        let issued = std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_secs() as i64);
+        let issued = crate::chance::utc().unix_timestamp();
         let ban = Ban {
             kind,
             id: id.into(),
@@ -380,10 +383,21 @@ impl World {
     pub(crate) fn refresh_scene_config(&mut self) {
         let friendly_fire = self.auth.config.friendly_fire;
         self.scene_config.flags = (self.scene_config.flags & !1) | u8::from(friendly_fire);
+        self.show_scene_config();
+    }
+    /// Sends the clients what is new of the settings they see.
+    fn show_scene_config(&mut self) {
+        let Some((net, component)) = self.config_sync else { return };
         let next = self.scene_config.clone();
-        if let Some((net, component)) = self.config_sync {
-            self.edit::<SyncConfig>(net, component, 0b11).copy_vars(&next);
-        }
+        let changed = self.edit::<SyncConfig>(net, component, 0).renew(&next);
+        self.edit::<SyncConfig>(net, component, changed);
+    }
+    /// ServerConfigSynchronizer.RefreshAllConfigs after the files were read again. The name has its own way.
+    pub(crate) fn reload_scene_config(&mut self, roles: &sl_config::YamlConfig) {
+        let name = std::mem::take(&mut self.scene_config.name);
+        self.scene_config = SyncConfig::new(&self.auth.config, roles);
+        self.scene_config.name = name;
+        self.show_scene_config();
     }
 
     pub(crate) fn set_friendly_fire(&mut self, enabled: bool) {

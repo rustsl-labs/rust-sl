@@ -253,7 +253,7 @@ impl World {
     fn throw_audio(&self, srv: &mut Server, serial: u16, kind: u8) {
         self.animation_cue(Cue::Throw(serial, kind));
         let mut w = NetworkWriter::with_capacity(5);
-        w.write_u16(message_id(AUDIO));
+        w.write_u16(const { message_id(AUDIO) });
         w.write_u16(serial);
         w.write_u8(kind);
         self.send_authenticated(srv, &w);
@@ -563,7 +563,7 @@ impl World {
     fn deny_throw(&self, srv: &mut Server, id: u32, serial: u16) {
         if let Some(session) = self.sessions.get(&id) {
             let mut w = NetworkWriter::with_capacity(4);
-            w.write_u16(message_id(CANCELLATION));
+            w.write_u16(const { message_id(CANCELLATION) });
             w.write_u16(serial);
             srv.send_bytes(session.conn, w.as_slice(), RELIABLE);
         }

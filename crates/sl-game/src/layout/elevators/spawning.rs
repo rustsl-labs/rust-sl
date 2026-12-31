@@ -69,7 +69,7 @@ impl Chamber {
                 self.extents(),
                 radius,
                 self.prefab.height_offset?,
-                &mut Random::new(rand::random::<i32>() & i32::MAX),
+                &mut Random::new(crate::chance::random::<i32>() & i32::MAX),
             );
         }
         let s = &mut self.spawning;

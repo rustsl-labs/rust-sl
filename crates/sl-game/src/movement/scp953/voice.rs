@@ -175,7 +175,7 @@ impl World {
             let mut found = Vec::new();
             for candidate in assets().scp953.kill.iter().filter(|c| c.matches(role, item, kind)) {
                 found.push(candidate);
-                if rand::thread_rng().gen::<f32>() < candidate.prevent {
+                if crate::chance::Chance.gen::<f32>() < candidate.prevent {
                     break;
                 }
             }

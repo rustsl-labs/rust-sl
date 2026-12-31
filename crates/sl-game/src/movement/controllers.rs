@@ -97,7 +97,7 @@ impl World {
             relative = ?point.relative, connected = self.sessions.contains_key(&id), "position override");
         if let Some(session) = self.sessions.get(&id) {
             let mut w = NetworkWriter::new();
-            w.write_u16(message_id(super::OVERRIDE));
+            w.write_u16(const { message_id(super::OVERRIDE) });
             point.write_position(&mut w);
             srv.send_bytes(session.conn, w.as_slice(), RELIABLE);
         }

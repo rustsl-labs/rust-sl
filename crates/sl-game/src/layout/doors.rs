@@ -7,6 +7,7 @@
 //! A door object can be listed by several NetworkIdentities: a checkpoint
 //! identity enumerates its sub-doors, which also own an identity. Each
 //! (netId, component) pair is a [`DoorView`] of one logical [`Door`].
+use crate::sleepers::{Sleeper, Sleepers};
 use crate::{HashMap, HashSet};
 use super::{
     geometry::{pose, slot, Pose},
@@ -344,6 +345,35 @@ impl Behaviour for DoorView {
     }
 }
 
+impl Sleeper for Door {
+    fn rests(&self) -> bool {
+        let v = &self.vars;
+        let own = match self.kind {
+            Kind::Breakable => self.prev_destroyed == v.extra[0],
+            Kind::Pryable => self.pry_cooldown <= 0.,
+            Kind::Checkpoint => v.sequence == 0,
+            _ => true,
+        };
+        // An open part of a checkpoint is what its sequence waits for.
+        let part = self.kind == Kind::Checkpoint || self.parent.is_some();
+        own && !(part && v.target)
+            && self.existence == 0
+            && self.prev_lock == v.locks
+            && self.prev_state == v.target
+            && self.denied <= 0.
+            && !self.pending
+            && (!self.kind.basic() || !self.refresh && self.anim_cooldown <= 0.)
+            && (self.cfg.locker.is_none() || !self.locker_dirty)
+            && self.posed
+            && self.driver.idle()
+    }
+    /// The other parts of the same checkpoint.
+    fn kin(all: &[Self], i: usize) -> impl Iterator<Item = usize> + '_ {
+        let top = all[i].parent.unwrap_or(i);
+        std::iter::once(top).chain(all[top].subs.iter().copied()).filter(move |&k| k != i)
+    }
+}
+
 /// IDoorDriver on the server.
 enum Driver {
     /// AnimatorDoorDriver.
@@ -383,6 +413,14 @@ impl Driver {
             Driver::Animator(animator) => animator.tick(dt),
             Driver::Roller(roller) => roller.tick(dt),
             Driver::Delegated(_) => false,
+        }
+    }
+    /// Whether `tick` changes nothing until the next command.
+    fn idle(&self) -> bool {
+        match self {
+            Driver::Animator(animator) => animator.idle(),
+            Driver::Roller(roller) => roller.idle(),
+            Driver::Delegated(_) => true,
         }
     }
     fn posed(&self) -> Option<(rigs::Instance, rigs::Posed)> {
@@ -523,7 +561,7 @@ struct Release {
 
 #[derive(Default)]
 pub(crate) struct Doors {
-    pub(crate) list: Vec<Door>,
+    pub(crate) list: Sleepers<Door>,
     objects: HashMap<ObjectKey, usize>,
     views: HashMap<(u32, usize), usize>,
     targets: HashMap<u32, Target>,
@@ -1406,14 +1444,18 @@ impl World {
         }
         let (by, door) = (Player(player), api::Door(i as u32));
         let asked = ask!(self, srv, PlayerInteractingDoor { player: by, door, can_open: permitted && !locked });
-        let Some(can_open) = asked.map(|e| e.can_open) else { return };
+        // A door that is locked says so, even if a plugin refused.
+        let refused = asked.is_none();
+        let Some(can_open) = asked.map(|e| e.can_open).or(locked.then_some(false)) else { return };
         if locked && !can_open {
             if self.doors.list[i].denied <= 0. {
                 self.doors.list[i].denied = DENIED_COOLDOWN;
                 self.lock_bypass_denied(srv, i);
                 self.permission_used(srv, callback, false, &self.door_requester(i));
             }
-            tell!(self, srv, PlayerInteractedDoor { player: by, door, can_open });
+            if !refused {
+                tell!(self, srv, PlayerInteractedDoor { player: by, door, can_open });
+            }
             return;
         }
         if !self.doors.allow_interacting(i) {
@@ -1548,11 +1590,16 @@ impl World {
                 }
             }
         }
+        // Who was at rest may be woken by another door along the way.
         for i in 0..self.doors.len() {
-            self.update_door(i, dt);
+            if self.doors.list.awake(i) {
+                self.update_door(i, dt);
+            }
         }
         for i in 0..self.doors.len() {
-            self.update_locker(i);
+            if self.doors.list.awake(i) {
+                self.update_locker(i);
+            }
         }
         for a in 0..self.doors.airlocks.len() {
             self.update_airlock(a, dt);
@@ -1573,17 +1620,22 @@ impl World {
             }
         }
         for i in 0..self.doors.len() {
-            self.animate_door(i, dt);
+            if self.doors.list.awake(i) {
+                self.animate_door(i, dt);
+            }
         }
         self.layout.scene.settle();
         for i in 0..self.doors.len() {
-            self.refresh_door_collision(i);
+            if self.doors.list.awake(i) {
+                self.refresh_door_collision(i);
+            }
         }
+        self.doors.list.sleep();
     }
 
     fn update_door(&mut self, i: usize, dt: f32) {
         // DoorVariant.Update
-        let d = &mut self.doors.list[i];
+        let d = self.doors.list.quiet(i);
         if d.existence == 0 {
             if d.prev_lock != d.vars.locks {
                 // LockChanged and OnLockChanged have no server listeners.
@@ -1604,7 +1656,7 @@ impl World {
                 let trigger = d.trigger.take();
                 self.door_action(i, action, trigger);
                 // A listener may already have changed TargetState.
-                let d = &mut self.doors.list[i];
+                let d = self.doors.list.quiet(i);
                 if d.vars.target {
                     d.closing = false;
                 } else {
@@ -1616,12 +1668,12 @@ impl World {
         } else {
             d.existence -= 1;
         }
-        let d = &mut self.doors.list[i];
+        let d = self.doors.list.quiet(i);
         if d.denied > 0. {
             d.denied -= dt;
         }
         if d.pending && !self.doors.anticheat_passage(i) {
-            let d = &mut self.doors.list[i];
+            let d = self.doors.list.quiet(i);
             d.pending = false;
             d.closing = false;
         }
@@ -1630,14 +1682,14 @@ impl World {
             // BasicDoor.Update
             if self.doors.list[i].refresh {
                 let applied = self.try_apply_animation(i);
-                self.doors.list[i].refresh = !applied;
+                self.doors.list.quiet(i).refresh = !applied;
             }
-            let d = &mut self.doors.list[i];
+            let d = self.doors.list.quiet(i);
             if d.anim_cooldown > 0. {
                 d.anim_cooldown -= dt;
             }
         }
-        let d = &mut self.doors.list[i];
+        let d = self.doors.list.quiet(i);
         match kind {
             Kind::Breakable => {
                 // ClientDestroyEffects also run on the server: the leaves deactivate.
@@ -1666,7 +1718,7 @@ impl World {
             0.85
         };
         let exact = self.doors.exact(i);
-        let d = &mut self.doors.list[i];
+        let d = self.doors.list.quiet(i);
         let target = d.vars.target;
         if let Some(last) = d.applied {
             if last == target {
@@ -1719,14 +1771,14 @@ impl World {
         match current {
             GRANTED => {
                 if subs.iter().all(|&s| self.doors.considered_open(s)) {
-                    self.doors.list[i].remaining = loop_time;
+                    self.doors.list.quiet(i).remaining = loop_time;
                     OPEN_LOOP
                 } else {
                     GRANTED
                 }
             }
             OPEN_LOOP => {
-                let d = &mut self.doors.list[i];
+                let d = self.doors.list.quiet(i);
                 d.remaining -= dt;
                 if d.remaining > 0. || !can_close {
                     return OPEN_LOOP;
@@ -1738,7 +1790,7 @@ impl World {
                 if !can_close {
                     return OPEN_LOOP;
                 }
-                let d = &mut self.doors.list[i];
+                let d = self.doors.list.quiet(i);
                 d.remaining -= dt;
                 if d.remaining > 0. {
                     return WARNING;
@@ -1764,7 +1816,7 @@ impl World {
             let locks = d.vars.locks | reason;
             self.door_set_locks(i, locks);
         }
-        self.doors.list[i].locker_dirty = false;
+        self.doors.list.quiet(i).locker_dirty = false;
     }
 
     /// AirlockController.Update.
@@ -1802,7 +1854,7 @@ impl World {
 
     /// The Animator or RollerDoorDriver update of the leaves.
     fn animate_door(&mut self, i: usize, dt: f32) {
-        let d = &mut self.doors.list[i];
+        let d = self.doors.list.quiet(i);
         if !d.driver.tick(dt) && d.posed {
             return;
         }
@@ -1828,7 +1880,7 @@ impl World {
             for &(net, c) in &self.doors.list[i].views {
                 self.layout.scene.set_leaves(net, c, state.0, state.1);
             }
-            self.doors.list[i].colliding = Some(state);
+            self.doors.list.quiet(i).colliding = Some(state);
         }
         // Scp106MovementModule.GetSlowdownFromCollider.
         let passable = self.doors.scp106_passable(i);
@@ -1837,7 +1889,7 @@ impl World {
             for &(net, c) in &self.doors.list[i].views {
                 self.layout.scene.set_slowdown(net, c, slowing);
             }
-            self.doors.list[i].slowing = Some(slowing);
+            self.doors.list.quiet(i).slowing = Some(slowing);
         }
     }
 }

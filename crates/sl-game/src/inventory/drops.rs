@@ -96,6 +96,11 @@ impl World {
     /// ItemBase.ServerDropItem: spawn the pickup, then remove the instance.
     pub(super) fn server_drop_item_base(&mut self, srv: &mut Server, id: u32, serial: u16) -> Option<u32> {
         let item = *self.inventory(id)?.items.get(serial)?;
+        // What was thrown is on its way and only stays in the hand until the animation is over.
+        if self.throwable_pending_removal(serial) {
+            self.server_remove_item(srv, id, serial);
+            return None;
+        }
         template(item.kind)?.pickup?;
         let info = Info {
             kind: item.kind,

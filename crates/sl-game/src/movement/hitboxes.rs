@@ -109,6 +109,9 @@ impl Model {
     }
 }
 
+pub(super) fn prepare() {
+    data();
+}
 fn data() -> &'static Data {
     static DATA: OnceLock<Data> = OnceLock::new();
     DATA.get_or_init(|| {

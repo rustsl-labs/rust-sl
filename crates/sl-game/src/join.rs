@@ -16,6 +16,7 @@ mod password;
 mod reports;
 pub use reports::{Report, ReportReply, ReportRequest};
 pub use password::Login;
+pub(crate) use password::Guesses;
 mod remote_admin;
 pub(crate) use remote_admin::{attachment_name, require, role_name, DrawableLines, Stripdown, BUILD_TIMESTAMP};
 pub use remote_admin::parse_color;
@@ -23,6 +24,8 @@ pub use remote_admin::parse_color;
 pub(crate) struct Session {
     pub(crate) do_not_track: bool,
     pub(crate) group_override: Option<String>,
+    /// `ServerRoles._group` with its name: what he got last, whatever became of the lists since.
+    pub(crate) group: Option<(String, permissions::Group)>,
     claims: Option<permissions::Claims>,
     pub(crate) hidden_spectatable: bool,
     pub(crate) conn: ConnId,
@@ -68,6 +71,7 @@ impl Session {
         Self {
             do_not_track: false,
             group_override: None,
+            group: None,
             claims: None,
             hidden_spectatable: false,
             conn,
@@ -388,11 +392,41 @@ impl World {
         roles.badge = Text(visible.then_some(badge.token));
         roles.signature = Text(Some(badge.signature));
     }
-    fn local_group(&mut self, srv: &mut Server, n: u32, refresh: bool) -> Option<bool> {
+    /// `ServerRoles.RefreshPermissions`, or `SetGroup` after a command that asked the plugins already. False if a plugin refused, and
+    /// whether the badge covers the global one if he belongs to a group.
+    fn local_group(&mut self, srv: &mut Server, n: u32, refresh: bool, asked: bool) -> (bool, Option<bool>) {
+        let mut allowed = true;
+        let cover = self.give_group(srv, n, refresh, asked, &mut allowed);
+        (allowed, cover)
+    }
+    fn give_group(&mut self, srv: &mut Server, n: u32, refresh: bool, asked: bool, allowed: &mut bool) -> Option<bool> {
         let verified = self.auth.verified();
+        let named = |world: &World| {
+            let session = world.sessions.get(&n)?;
+            let name = world.permissions.group_name(session.user.as_deref()?, session.group_override.as_deref())?;
+            Some((name.to_owned(), world.permissions.named(name)?.clone()))
+        };
+        let mut group = named(self);
+        if let Some((name, _)) = group.as_ref().filter(|_| !asked) {
+            let event = ask!(self, srv, PlayerChangingGroup { player: Player(n), group: Some(name.clone()) });
+            match event {
+                // A plugin gives him another one.
+                Some(event) if event.group.as_ref() != Some(name) => {
+                    self.sessions.get_mut(&n)?.group_override = Some(event.group.unwrap_or_else(|| "-1".into()));
+                    group = named(self);
+                }
+                Some(_) => {}
+                // He keeps what he has.
+                None => {
+                    *allowed = false;
+                    return None;
+                }
+            }
+        }
         let session = self.sessions.get_mut(&n)?;
         session.permissions = session.claims.as_ref().map_or(0, |claims| self.permissions.global(claims, verified));
-        let g = self.permissions.effective_group(session.user.as_deref()?, session.group_override.as_deref())?.clone();
+        session.group = group;
+        let g = session.group.as_ref()?.1.clone();
         session.permissions |= g.bits;
         let source = if session.group_override.is_some() { "set by server administrator" } else { "local permissions" };
         session.channel.console(srv, session.conn, &format!("cyan#Updating your group on server ({source})..."));
@@ -426,6 +460,10 @@ impl World {
         Some(cover)
     }
     pub(crate) fn refresh_local(&mut self, srv: &mut Server, n: u32, hide: bool) {
+        self.renew_group(srv, n, hide, false);
+    }
+    /// `asked`: the plugins had their say about the group.
+    pub(crate) fn renew_group(&mut self, srv: &mut Server, n: u32, hide: bool, asked: bool) {
         let roles = self.edit::<ServerRoles>(n, 0, 15);
         roles.text = Text(None);
         roles.color = Text(None);
@@ -433,8 +471,13 @@ impl World {
         roles.signature = Text(None);
         self.sessions.get_mut(&n).unwrap().hidden = None;
         srv.send_rpc(n, 0, function_hash(wire::RESET), &[], RELIABLE, true);
-        self.local_group(srv, n, true);
-        self.finalize_group(srv, n);
+        let (allowed, cover) = self.local_group(srv, n, true, asked);
+        if allowed {
+            self.finalize_group(srv, n);
+            if asked || cover.is_some() {
+                self.tell_group(srv, n);
+            }
+        }
         if hide {
             if let Some(text) = self.get::<ServerRoles>(n, 0).unwrap().text.0.clone() {
                 let roles = self.edit::<ServerRoles>(n, 0, 3);
@@ -484,15 +527,15 @@ impl World {
             (true, true) => "local and global",
             (true, false) => "local only",
             (false, true) => "global only",
-            _ => return,
+            _ => "",
         };
-        self.sessions.get_mut(&n).unwrap().channel.console(
-            srv,
-            receiver,
-            &format!(
-                "gray#Hidden badges ({scope}) have been displayed for you (if there are any)."
-            ),
-        );
+        if !scope.is_empty() {
+            let text = format!("gray#Hidden badges ({scope}) have been displayed for you (if there are any).");
+            self.sessions.get_mut(&n).unwrap().channel.console(srv, receiver, &text);
+        }
+    }
+    fn tell_group(&mut self, srv: &mut Server, n: u32) {
+        tell!(self, srv, PlayerChangedGroup { player: Player(n), group: self.group_name(n) });
     }
     fn authenticate(&mut self, srv: &mut Server, n: u32, response: auth::Response) {
         let session = self.sessions.get_mut(&n).unwrap();
@@ -571,9 +614,10 @@ impl World {
         self.refresh_real_id(srv, n);
         self.settings_joined(srv, n);
         self.late_join(srv, n);
-        let cover = self.local_group(srv, n, false);
+        let (_, cover) = self.local_group(srv, n, false, false);
         if cover.is_some() {
             self.finalize_group(srv, n);
+            self.tell_group(srv, n);
         }
         let verified = self.auth.verified();
         let session = self.sessions.get_mut(&n).unwrap();
@@ -601,6 +645,7 @@ impl World {
                     }
                 }
                 self.finalize_group(srv, n);
+                self.tell_group(srv, n);
             }
             Err(reason) => session.channel.console(
                 srv,
@@ -847,6 +892,14 @@ impl World {
         String::from_utf16_lossy(&units)
     }
 
+    /// BanPlayer.KickUser.
+    pub(crate) fn kick_player(&mut self, srv: &mut Server, sender: Option<u32>, target: u32, reason: &str) {
+        let Some(conn) = self.sessions.get(&target).map(|s| s.conn) else { return };
+        let (player, issuer) = (sl_plugin::api::Player(target), sender.map(sl_plugin::api::Player));
+        let Some(asked) = ask!(self, srv, PlayerKicking { player, issuer, reason: reason.to_owned() }) else { return };
+        srv.kick(conn, &format!("You have been kicked. Reason: {}", asked.reason));
+        tell!(self, srv, PlayerKicked { player, issuer, reason: asked.reason });
+    }
     /// BanPlayer.BanUser, or KickUser without `seconds`.
     pub(crate) fn ban_player(
         &mut self,
@@ -856,46 +909,59 @@ impl World {
         seconds: i64,
         reason: &str,
     ) -> std::io::Result<()> {
-        use sl_plugin::{api::Player, types::BanKind};
         let Some(session) = self.sessions.get(&target) else { return Ok(()) };
-        let conn = session.conn;
-        if self.auth.verified() && session.bypass_bans {
-            srv.kick(conn, &format!("You have been kicked. Reason: {reason}"));
+        if seconds <= 0 {
+            self.kick_player(srv, sender, target, reason);
             return Ok(());
         }
-        if seconds > 0 && session.bypass_bans {
-            return Ok(());
-        }
-        let (player, issuer, reason) = (Player(target), sender.map(Player), reason.to_owned());
-        let (seconds, reason) = if seconds > 0 {
-            match ask!(self, srv, PlayerBanning { player, issuer, seconds: seconds as u64, reason }) {
-                Some(e) => (e.seconds.clamp(1, u32::MAX.into()) as i64, e.reason),
-                None => return Ok(()),
-            }
-        } else {
-            match ask!(self, srv, PlayerKicking { player, issuer, reason }) {
-                Some(e) => (0, e.reason),
-                None => return Ok(()),
-            }
+        let known = crate::friendly_fire::Known {
+            user: session.user.clone(),
+            address: srv.connection(session.conn).map(|c| c.address()).unwrap_or_default(),
+            bypass: session.bypass_bans,
         };
-        if seconds > 0 {
-            let nick = self.get::<NicknameSync>(target, 3).and_then(|n| n.nick.0.as_deref()).unwrap_or("(null)");
-            let (name, by) = (self.ban_nickname(nick), self.sender_name(sender));
-            let user = self.sessions.get(&target).and_then(|s| s.user.clone());
-            let address = srv.connection(conn).filter(|_| self.auth.config.ip_banning).map(|c| c.address());
-            for (kind, id) in [(BanKind::Ip, address), (BanKind::UserId, user)] {
-                if let Some(id) = id {
-                    self.issue_ban(srv, kind, &id, (&name, &by), &reason, seconds as u32)?;
-                }
+        let nick = self.get::<NicknameSync>(target, 3).and_then(|n| n.nick.0.clone());
+        self.ban_known(srv, sender, target, known, nick.as_deref().unwrap_or("(null)"), seconds, reason)
+    }
+    /// BanPlayer.BanUser for a Footprint, whose player can be gone.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ban_known(
+        &mut self,
+        srv: &mut Server,
+        sender: Option<u32>,
+        target: u32,
+        known: crate::friendly_fire::Known,
+        nick: &str,
+        seconds: i64,
+        reason: &str,
+    ) -> std::io::Result<()> {
+        use sl_plugin::{api::Player, types::BanKind};
+        if known.bypass {
+            return Ok(());
+        }
+        let (player, issuer) = (Player(target), sender.map(Player));
+        let Some(asked) = ask!(self, srv, PlayerBanning { player, issuer, seconds: seconds as u64, reason: reason.to_owned() }) else {
+            return Ok(());
+        };
+        let (seconds, reason) = (asked.seconds.clamp(1, u32::MAX.into()), asked.reason);
+        let (name, by) = (self.ban_nickname(nick), self.sender_name(sender));
+        let address = self.auth.config.ip_banning.then_some(known.address);
+        for (kind, id) in [(BanKind::Ip, address), (BanKind::UserId, known.user)] {
+            if let Some(id) = id.filter(|id| !id.is_empty()) {
+                self.issue_ban(srv, kind, &id, (&name, &by), &reason, seconds as u32)?;
             }
         }
+        let message = format!("You have been banned. Reason: {reason}");
+        tell!(self, srv, PlayerBanned { player, issuer, seconds, reason });
+        if let Some(session) = self.sessions.get(&target) {
+            srv.kick(session.conn, &message);
+        }
+        Ok(())
+    }
+    /// What BanCommand tells everybody about it.
+    pub(crate) fn broadcast_ban(&mut self, srv: &mut Server, target: u32, kick: bool) -> std::io::Result<()> {
         let config = &self.auth.config;
-        let (broadcast, template, duration) = if seconds == 0 {
-            (
-                config.broadcast_kicks,
-                &config.broadcast_kick_text,
-                config.broadcast_kick_duration,
-            )
+        let (on, template, duration) = if kick {
+            (config.broadcast_kicks, &config.broadcast_kick_text, config.broadcast_kick_duration)
         } else {
             (
                 config.broadcast_bans,
@@ -903,28 +969,14 @@ impl World {
                 config.broadcast_ban_duration,
             )
         };
-        if let Some(host) = self.host.filter(|_| broadcast) {
+        if let Some(host) = self.host.filter(|_| on) {
             let combined = self.ra_nick(target).combined();
             let mut body = NetworkWriter::new();
             body.write_string(Some(&template.replace("%nick%", &combined)))
                 .map_err(std::io::Error::other)?;
             body.write_u16(duration);
             body.write_u8(0);
-            srv.send_rpc(
-                host,
-                10,
-                (-775219482i32) as u16,
-                body.as_slice(),
-                RELIABLE,
-                true,
-            );
-        }
-        let action = if seconds == 0 { "kicked" } else { "banned" };
-        srv.kick(conn, &format!("You have been {action}. Reason: {reason}"));
-        if seconds > 0 {
-            tell!(self, srv, PlayerBanned { player, issuer, seconds: seconds as u64, reason });
-        } else {
-            tell!(self, srv, PlayerKicked { player, issuer, reason });
+            srv.send_rpc(host, 10, (-775219482i32) as u16, body.as_slice(), RELIABLE, true);
         }
         Ok(())
     }
@@ -935,15 +987,12 @@ impl World {
         if s.global_kick {
             return u8::MAX;
         }
-        let user = s.user.as_deref().unwrap_or_default();
-        self.permissions.effective_group(user, s.group_override.as_deref()).map_or(0, |g| g.kick_power)
+        s.group.as_ref().map_or(0, |(_, g)| g.kick_power)
     }
 
     /// ServerRoles.Group.RequiredKickPower.
     pub(crate) fn required_kick_power(&self, id: u32) -> u8 {
-        let s = &self.sessions[&id];
-        let user = s.user.as_deref().unwrap_or_default();
-        self.permissions.effective_group(user, s.group_override.as_deref()).map_or(0, |g| g.required_kick_power)
+        self.sessions[&id].group.as_ref().map_or(0, |(_, g)| g.required_kick_power)
     }
 
     /// A player may kick others whose required kick power is not above theirs.
@@ -1012,7 +1061,7 @@ impl Game for World {
         if !self.auth.config.online_mode {
             let user = format!(
                 "ID_Offline_{n}_{}",
-                time::OffsetDateTime::now_utc().unix_timestamp()
+                crate::chance::utc().unix_timestamp()
             );
             self.publish_id(n, auth::hash_id(&user));
             session.user = Some(user);
@@ -1038,7 +1087,6 @@ impl Game for World {
         if !self.auth.config.online_mode {
             self.settings_joined(srv, n);
             self.late_join(srv, n);
-            tell!(self, srv, PlayerJoined { player: Player(n) });
         }
     }
     fn on_leaving(&mut self, srv: &mut Server, c: &sl_core::Connection, disconnect_drop: bool) {
@@ -1185,6 +1233,10 @@ impl Game for World {
                 if joined && self.auth.config.enable_sync_command_binding {
                     self.sync_bindings(srv, n);
                 }
+                // Without online mode somebody has joined as soon as he said his name.
+                if joined {
+                    tell!(self, srv, PlayerJoined { player: Player(n) });
+                }
             }
             Action::Preferences {
                 preference,
@@ -1243,6 +1295,7 @@ impl Game for World {
         self.update_lights(dt);
         self.update_stations(srv, srv.local_time());
         self.update_landlines(srv, dt);
+        self.drain_dropped_radios(dt);
         self.update_generators(srv, dt);
         self.update_recontainer(dt);
         self.update_pocket(srv, dt);

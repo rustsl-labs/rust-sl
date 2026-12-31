@@ -10,7 +10,7 @@ pub const MESSAGE: &str = "PlayerRoles.Subroutines.SubroutineMessage";
 /// SubroutineMessage.Write: the payload length is a byte, with 255 adding a
 /// ushort extension; anything past 65790 bytes is sent empty.
 pub fn write_message(w: &mut NetworkWriter, index: u8, player: i32, role: Role, payload: &[u8]) {
-    w.write_u16(message_id(MESSAGE));
+    w.write_u16(const { message_id(MESSAGE) });
     w.write_u8(index);
     if index == 0 {
         return;

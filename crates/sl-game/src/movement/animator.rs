@@ -59,8 +59,9 @@ enum Node {
         #[serde(default)]
         y: i32,
         at: Vec<[f32; 2]>,
+        /// The index in `Library::bands` of a tree of two parameters that is not simple.
         #[serde(skip)]
-        bands: OnceLock<Bands>,
+        bands: usize,
     },
 }
 #[derive(Deserialize)]
@@ -84,6 +85,9 @@ struct Machine {
     start: usize,
     any: Vec<Transition>,
     states: Vec<State>,
+    /// The layers that decide how long a cycle takes.
+    #[serde(skip)]
+    timed: Vec<usize>,
 }
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -120,6 +124,69 @@ pub(super) struct Controller {
     params: Vec<(String, bool, f32)>,
     layers: Vec<Layer>,
     machines: Vec<Machine>,
+    /// The index of every `Often`.
+    #[serde(skip)]
+    often: [Option<usize>; OFTEN.len()],
+    /// The index of a layer by its id modulo the length, which no two share.
+    #[serde(skip)]
+    by_id: Vec<Option<(u32, usize)>>,
+    /// Whether how long a cycle takes depends on a parameter.
+    #[serde(skip)]
+    paces: Vec<bool>,
+}
+/// The parameters that nearly every model sets in nearly every frame.
+#[derive(Clone, Copy)]
+pub(super) enum Often {
+    Forward,
+    Strafe,
+    Speed,
+    Grounded,
+    IsGrounded,
+    ItemBlend,
+    FocusDirection,
+}
+const OFTEN: [&str; 7] = ["Forward", "Strafe", "Speed", "Grounded", "IsGrounded", "ItemOverrideBlend", "FocusDirection"];
+impl Controller {
+    /// What only depends on the data.
+    fn index(&mut self, bands: &mut Vec<(Vec<[f32; 2]>, Bands)>) {
+        self.often = OFTEN.map(|name| self.params.iter().position(|p| p.0 == name));
+        for (i, layer) in self.layers.iter().enumerate() {
+            if layer.sync == 0 || layer.timing {
+                self.machines[layer.machine].timed.push(i);
+            }
+        }
+        self.paces = vec![false; self.params.len()];
+        for node in self.machines.iter().flat_map(|m| &m.states).flat_map(|s| &s.trees).flatten() {
+            if let Node::Tree { x, y, .. } = node {
+                for i in [*x, *y].into_iter().filter_map(|i| usize::try_from(i).ok()) {
+                    self.paces[i] = true;
+                }
+            }
+        }
+        let ids: Vec<u32> = self.layers.iter().map(|l| l.id).collect();
+        // The first layer with an id counts.
+        let first = |i: usize| !ids[..i].contains(&ids[i]);
+        for size in 16.. {
+            let mut slots = vec![None; size];
+            let free = (0..ids.len()).filter(|&i| first(i)).all(|i| {
+                slots[ids[i] as usize % size].replace((ids[i], i)).is_none()
+            });
+            if free {
+                self.by_id = slots;
+                break;
+            }
+        }
+        for tree in self.machines.iter_mut().flat_map(|m| &mut m.states).flat_map(|s| &mut s.trees).flatten() {
+            if let Node::Tree { kind, at, bands: index, .. } = tree {
+                if *kind > 1 {
+                    *index = bands.iter().position(|b| b.0 == *at).unwrap_or_else(|| {
+                        bands.push((at.clone(), Bands::new(at)));
+                        bands.len() - 1
+                    });
+                }
+            }
+        }
+    }
 }
 #[derive(Deserialize)]
 struct Bone {
@@ -250,8 +317,13 @@ struct Library {
     names: HashMap<String, Vec<usize>>,
     items: HashMap<i32, Item>,
     overrides: HashMap<String, usize>,
+    /// With the places they belong to.
+    bands: Vec<(Vec<[f32; 2]>, Bands)>,
 }
 
+pub(super) fn prepare() {
+    library();
+}
 fn library() -> &'static Library {
     #[derive(Deserialize)]
     #[serde(untagged)]
@@ -300,7 +372,11 @@ fn library() -> &'static Library {
     }
     static LIBRARY: OnceLock<Library> = OnceLock::new();
     LIBRARY.get_or_init(|| {
-        let raw: Raw = serde_json::from_str(include_str!("../../../../data/animators.json")).unwrap();
+        let mut raw: Raw = serde_json::from_str(include_str!("../../../../data/animators.json")).unwrap();
+        let mut bands = Vec::new();
+        for controller in &mut raw.controllers {
+            controller.index(&mut bands);
+        }
         let mut names: HashMap<String, Vec<usize>> = HashMap::default();
         for (i, clip) in raw.clips.iter().enumerate() {
             names.entry(clip.name.clone()).or_default().push(i);
@@ -334,6 +410,7 @@ fn library() -> &'static Library {
             names,
             items: raw.items,
             overrides: raw.overrides,
+            bands,
         }
     })
 }
@@ -382,61 +459,58 @@ type Part = ([f32; 7], [f32; 7], [bool; 2]);
 /// No blend tree of the game has more children.
 const KIDS: usize = 32;
 
-/// The weights of Unity's 2D blend trees.
-fn weights_2d(simple: bool, at: &[[f32; 2]], bands: &OnceLock<Bands>, p: [f32; 2]) -> [f32; KIDS] {
+/// The weights of a SimpleDirectional2D tree.
+fn weights_simple(at: &[[f32; 2]], p: [f32; 2]) -> [f32; KIDS] {
     let length = |v: [f32; 2]| v[0].hypot(v[1]);
     // The signed angle in radians from a to b.
     let turn = |a: [f32; 2], b: [f32; 2]| (a[0] * b[1] - a[1] * b[0]).atan2(a[0] * b[0] + a[1] * b[1]);
     let mut weights = [0.; KIDS];
-    if simple {
-        // SimpleDirectional2D: the two directions around the input, and the center.
-        let center = at.iter().position(|&v| length(v) == 0.);
-        let around = |sign: f32| {
-            let mut best: Option<(f32, usize)> = None;
-            for (i, &v) in at.iter().enumerate().filter(|(_, &v)| length(v) > 0.) {
-                let angle = (turn(p, v) * sign).rem_euclid(std::f32::consts::TAU);
-                if best.is_none_or(|b| angle < b.0) {
-                    best = Some((angle, i));
-                }
-            }
-            best.map(|b| b.1)
-        };
-        let mut rest = 1.;
-        if length(p) > 0. {
-            if let (Some(a), Some(b)) = (around(1.), around(-1.)) {
-                let (u, v) = (at[a], at[b]);
-                let det = u[0] * v[1] - u[1] * v[0];
-                let (mut s, mut t) = if a == b || det.abs() < 1e-6 {
-                    (length(p) / length(u), 0.)
-                } else {
-                    ((p[0] * v[1] - p[1] * v[0]) / det, (u[0] * p[1] - u[1] * p[0]) / det)
-                };
-                (s, t) = (s.max(0.), t.max(0.));
-                let sum = s + t;
-                if sum > 1. {
-                    (s, t) = (s / sum, t / sum);
-                }
-                weights[a] += s;
-                weights[b] += t;
-                rest = (1. - s - t).max(0.);
+    // The two directions around the input, and the center.
+    let center = at.iter().position(|&v| length(v) == 0.);
+    let around = |sign: f32| {
+        let mut best: Option<(f32, usize)> = None;
+        for (i, &v) in at.iter().enumerate().filter(|(_, &v)| length(v) > 0.) {
+            let angle = (turn(p, v) * sign).rem_euclid(std::f32::consts::TAU);
+            if best.is_none_or(|b| angle < b.0) {
+                best = Some((angle, i));
             }
         }
-        match center {
-            Some(i) => weights[i] += rest,
-            None => weights[..at.len()].iter_mut().for_each(|w| *w += rest / at.len() as f32),
+        best.map(|b| b.1)
+    };
+    let mut rest = 1.;
+    if length(p) > 0. {
+        if let (Some(a), Some(b)) = (around(1.), around(-1.)) {
+            let (u, v) = (at[a], at[b]);
+            let det = u[0] * v[1] - u[1] * v[0];
+            let (mut s, mut t) = if a == b || det.abs() < 1e-6 {
+                (length(p) / length(u), 0.)
+            } else {
+                ((p[0] * v[1] - p[1] * v[0]) / det, (u[0] * p[1] - u[1] * p[0]) / det)
+            };
+            (s, t) = (s.max(0.), t.max(0.));
+            let sum = s + t;
+            if sum > 1. {
+                (s, t) = (s / sum, t / sum);
+            }
+            weights[a] += s;
+            weights[b] += t;
+            rest = (1. - s - t).max(0.);
         }
-        return weights;
     }
-    bands.get_or_init(|| Bands::new(at)).weigh(p)
+    match center {
+        Some(i) => weights[i] += rest,
+        None => weights[..at.len()].iter_mut().for_each(|w| *w += rest / at.len() as f32),
+    }
+    weights
 }
 
 /// The gradient bands in polar space of a FreeformDirectional2D tree.
 struct Bands {
     /// Length and heading of each child.
     polar: Vec<[f32; 2]>,
-    /// For each pair: the inverse mean length, the way to the other child over
-    /// its squared length, and whether both have a heading.
-    pairs: Vec<([f32; 3], bool)>,
+    /// For each child and each four others: the inverse mean lengths, and the way to the other child over its squared
+    /// length. The turn is zero unless both have a heading. A child is as far from itself as nothing else.
+    pairs: Vec<[[f32; 4]; 3]>,
 }
 fn wrap(angle: f32) -> f32 {
     use std::f32::consts::{PI, TAU};
@@ -451,14 +525,21 @@ fn wrap(angle: f32) -> f32 {
 impl Bands {
     fn new(at: &[[f32; 2]]) -> Self {
         let polar: Vec<[f32; 2]> = at.iter().map(|v| [v[0].hypot(v[1]), v[1].atan2(v[0])]).collect();
-        let mut pairs = Vec::with_capacity(at.len() * at.len());
-        for a in &polar {
-            for b in &polar {
-                let inverse = 2. / (a[0] + b[0]).max(1e-6);
-                let headed = a[0] > 0. && b[0] > 0.;
-                let span = [(b[0] - a[0]) * inverse, if headed { wrap(b[1] - a[1]) * 2. } else { 0. }];
-                let square = (span[0] * span[0] + span[1] * span[1]).max(1e-12);
-                pairs.push(([inverse, span[0] / square, span[1] / square], headed));
+        let mut pairs = Vec::with_capacity(at.len() * at.len().div_ceil(4));
+        for (i, a) in polar.iter().enumerate() {
+            for (n, others) in polar.chunks(4).enumerate() {
+                // Zeros make for the full weight, which changes nothing.
+                let mut four = [[0.; 4]; 3];
+                for (k, b) in others.iter().enumerate().filter(|(k, _)| n * 4 + k != i) {
+                    let inverse = 2. / (a[0] + b[0]).max(1e-6);
+                    let headed = a[0] > 0. && b[0] > 0.;
+                    let span = [(b[0] - a[0]) * inverse, if headed { wrap(b[1] - a[1]) * 2. } else { 0. }];
+                    let square = (span[0] * span[0] + span[1] * span[1]).max(1e-12);
+                    for (lane, v) in four.iter_mut().zip([inverse, span[0] / square, span[1] / square]) {
+                        lane[k] = v;
+                    }
+                }
+                pairs.push(four);
             }
         }
         Self { polar, pairs }
@@ -467,19 +548,18 @@ impl Bands {
         let (size, angle) = (p[0].hypot(p[1]), p[1].atan2(p[0]));
         let count = self.polar.len();
         let mut weights = [0.; KIDS];
+        let groups = count.div_ceil(4);
         for (i, at) in self.polar.iter().enumerate() {
             let turn = if size > 0. { wrap(angle - at[1]) * 2. } else { 0. };
-            let mut weight = 1_f32;
-            for (j, ([inverse, x, y], headed)) in self.pairs[i * count..][..count].iter().enumerate() {
-                if i != j {
-                    let along = (size - at[0]) * inverse * x + if *headed { turn * y } else { 0. };
-                    weight = weight.min(1. - along);
-                    if weight <= 0. {
-                        break;
-                    }
+            let ahead = size - at[0];
+            let mut least = [1_f32; 4];
+            for [inverse, x, y] in &self.pairs[i * groups..][..groups] {
+                for k in 0..4 {
+                    let weight = 1. - (ahead * inverse[k] * x[k] + turn * y[k]);
+                    least[k] = if weight < least[k] { weight } else { least[k] };
                 }
             }
-            weights[i] = weight.max(0.);
+            weights[i] = least.into_iter().fold(1_f32, f32::min).max(0.);
         }
         let sum: f32 = weights.iter().sum();
         if sum > 0. {
@@ -552,6 +632,12 @@ pub(super) struct Animator {
     machines: Vec<Track2>,
     /// AnimatorOverrideController, by the original clip.
     overrides: Vec<(usize, Option<usize>)>,
+    /// The last weights by `Library::bands`: walking with and without an item goes by the same ones.
+    weighed: std::cell::Cell<(usize, [u32; 2], [f32; KIDS])>,
+    /// Counts what can change how long a cycle takes.
+    changes: u64,
+    /// For every machine the last state, the count and how long its cycle took.
+    paced: Vec<std::cell::Cell<(usize, u64, f32)>>,
 }
 
 impl Rig {
@@ -597,6 +683,9 @@ impl Animator {
                 .map(|m| Track2 { current: Playing { state: m.start, time: 0. }, next: None })
                 .collect(),
             overrides: Vec::new(),
+            weighed: std::cell::Cell::new((usize::MAX, [0; 2], [0.; KIDS])),
+            changes: 0,
+            paced: vec![std::cell::Cell::new((usize::MAX, 0, 0.)); controller.machines.len()],
         };
         animator.update(0.);
         animator
@@ -615,6 +704,20 @@ impl Animator {
     fn param(&self, name: &str) -> Option<usize> {
         self.controller.params.iter().position(|p| p.0 == name)
     }
+    /// `get` of a parameter that is used all the time, if the controller has it.
+    pub fn often(&self, name: Often) -> Option<f32> {
+        self.controller.often[name as usize].map(|i| self.params[i])
+    }
+    /// `set` of a parameter that is used all the time.
+    pub fn set_often(&mut self, name: Often, value: f32) {
+        if let Some(i) = self.controller.often[name as usize] {
+            self.put(i, value);
+        }
+    }
+    fn put(&mut self, param: usize, value: f32) {
+        self.changes += u64::from(self.controller.paces[param] && self.params[param].to_bits() != value.to_bits());
+        self.params[param] = value;
+    }
     pub fn has(&self, name: &str) -> bool {
         self.param(name).is_some()
     }
@@ -624,7 +727,7 @@ impl Animator {
     /// SetFloat, SetInteger, SetBool and SetTrigger.
     pub fn set(&mut self, name: &str, value: f32) {
         if let Some(i) = self.param(name) {
-            self.params[i] = value;
+            self.put(i, value);
         }
     }
     pub fn flag(&mut self, name: &str, value: bool) {
@@ -634,12 +737,13 @@ impl Animator {
         self.set(name, 1.);
     }
     /// SetFloat with a damp time.
-    pub fn damp(&mut self, name: &str, value: f32, damp: f32, dt: f32) {
-        let current = self.get(name);
-        self.set(name, current + (value - current) * dt / (damp + dt));
+    pub fn damp(&mut self, name: Often, value: f32, damp: f32, dt: f32) {
+        let current = self.often(name).unwrap_or_default();
+        self.set_often(name, current + (value - current) * dt / (damp + dt));
     }
     fn layer(&self, id: u32) -> Option<usize> {
-        self.controller.layers.iter().position(|l| l.id == id)
+        let slots = &self.controller.by_id;
+        slots[id as usize % slots.len()].filter(|l| l.0 == id).map(|l| l.1)
     }
     pub fn weight(&self, id: u32) -> f32 {
         self.layer(id).map_or(0., |i| self.weights[i])
@@ -647,11 +751,12 @@ impl Animator {
     pub fn set_weight(&mut self, id: u32, weight: f32) {
         // The base layer always has full weight.
         if let Some(i) = self.layer(id).filter(|&i| i > 0) {
-            self.weights[i] = weight.clamp(0., 1.);
+            self.set_layer(i, weight.clamp(0., 1.));
         }
     }
     /// The weight of a layer without a LayerRefId.
     pub fn set_layer(&mut self, index: usize, weight: f32) {
+        self.changes += u64::from(self.weights[index].to_bits() != weight.to_bits());
         self.weights[index] = weight;
     }
     /// GetCurrentAnimatorStateInfo.normalizedTime by layer index.
@@ -661,6 +766,7 @@ impl Animator {
     }
     /// AnimatorOverrideController[name]: None plays the placeholder.
     pub fn set_clip(&mut self, name: &str, clip: Option<usize>) {
+        self.changes += 1;
         for &original in library().names.get(name).into_iter().flatten() {
             match self.overrides.iter_mut().find(|o| o.0 == original) {
                 Some(entry) => entry.1 = clip,
@@ -711,7 +817,8 @@ impl Animator {
                 let value = |i: i32| usize::try_from(i).map_or(0., |i| self.params[i]);
                 let weights = match kind {
                     0 => weights_1d(at, value(*x)),
-                    kind => weights_2d(*kind == 1, at, bands, [value(*x), value(*y)]),
+                    1 => weights_simple(at, [value(*x), value(*y)]),
+                    _ => self.weigh(*bands, [value(*x), value(*y)]),
                 };
                 for (&kid, w) in kids.iter().zip(weights) {
                     if w > 1e-5 {
@@ -722,11 +829,23 @@ impl Animator {
             Node::Tree { .. } => {}
         }
     }
+    fn weigh(&self, bands: usize, p: [f32; 2]) -> [f32; KIDS] {
+        let key = p.map(f32::to_bits);
+        let last = self.weighed.get();
+        if (last.0, last.1) == (bands, key) {
+            return last.2;
+        }
+        let weights = library().bands[bands].1.weigh(p);
+        self.weighed.set((bands, key, weights));
+        weights
+    }
     /// The seconds of one normalized cycle on every layer of a machine.
     fn duration(&self, machine: usize, state: &State) -> f32 {
         let mut result = 1.;
-        for (i, layer) in self.controller.layers.iter().enumerate().filter(|(_, l)| l.machine == machine) {
-            if layer.sync > 0 && !layer.timing {
+        for &i in &self.controller.machines[machine].timed {
+            let layer = &self.controller.layers[i];
+            // It would not change the result.
+            if layer.sync > 0 && self.weights[i] == 0. {
                 continue;
             }
             let mut value = None;
@@ -741,15 +860,25 @@ impl Animator {
         }
         result.max(1e-4)
     }
-    fn advance(&self, machine: usize, playing: &mut Playing, dt: f32) -> f32 {
+    /// Returns the duration of the state if that mattered.
+    fn advance(&self, machine: usize, playing: &mut Playing, dt: f32) -> Option<f32> {
         let state = &self.controller.machines[machine].states[playing.state];
         let value = |i: i32| usize::try_from(i).ok().map(|i| self.params[i]);
-        let duration = self.duration(machine, state);
-        match value(state.time) {
-            Some(time) => playing.time = time,
-            None => playing.time += dt * state.speed * value(state.rate).unwrap_or(1.) / duration,
+        if let Some(time) = value(state.time) {
+            playing.time = time;
+            return None;
         }
-        duration
+        let step = dt * state.speed * value(state.rate).unwrap_or(1.);
+        if step == 0. {
+            return None;
+        }
+        let (known, changes, mut duration) = self.paced[machine].get();
+        if (known, changes) != (playing.state, self.changes) {
+            duration = self.duration(machine, state);
+            self.paced[machine].set((playing.state, self.changes, duration));
+        }
+        playing.time += step / duration;
+        Some(duration)
     }
     fn met(&self, t: &Transition) -> bool {
         t.when.iter().all(|&(param, mode, threshold)| {
@@ -794,7 +923,11 @@ impl Animator {
                 if let Some(t) = start {
                     used = &t.when;
                     let next = Playing { state: t.to, time: t.offset };
-                    let length = if t.fixed { t.duration } else { t.duration * duration };
+                    let length = if t.fixed {
+                        t.duration
+                    } else {
+                        t.duration * duration.unwrap_or_else(|| self.duration(index, &machine.states[state]))
+                    };
                     track = if length > 0. {
                         Track2 { next: Some((next, 0., length)), ..track }
                     } else {
@@ -806,7 +939,7 @@ impl Animator {
             // A trigger is consumed by the transition it starts.
             for i in used.iter().filter_map(|c| usize::try_from(c.0).ok()) {
                 if self.controller.params[i].1 {
-                    self.params[i] = 0.;
+                    self.put(i, 0.);
                 }
             }
         }
@@ -1221,15 +1354,15 @@ mod tests {
     fn directional_trees_interpolate_and_hit_their_children() {
         let ring = [[0., 0.], [0., 0.35], [0., -0.35], [-0.35, 0.], [0.35, 0.], [0., 1.], [1., 0.]];
         for (i, &p) in ring.iter().enumerate() {
-            let w = weights_2d(false, &ring, &Default::default(), p);
+            let w = Bands::new(&ring).weigh(p);
             assert!((w[i] - 1.).abs() < 1e-4, "{i} {w:?}");
         }
-        let w = weights_2d(false, &ring, &Default::default(), [0., 0.675]);
+        let w = Bands::new(&ring).weigh([0., 0.675]);
         assert!((w[1] - 0.5).abs() < 0.05 && (w[5] - 0.5).abs() < 0.05, "{w:?}");
         let square = [[0., -1.], [-1., -1.], [1., -1.], [0., 1.], [-1., 1.], [1., 1.], [0., 0.], [-1., 0.], [1., 0.]];
-        let w = weights_2d(true, &square, &Default::default(), [0., 0.25]);
+        let w = weights_simple(&square, [0., 0.25]);
         assert!((w[3] - 0.25).abs() < 1e-4 && (w[6] - 0.75).abs() < 1e-4, "{w:?}");
-        let w = weights_2d(true, &square, &Default::default(), [2., 2.]);
+        let w = weights_simple(&square, [2., 2.]);
         assert!((w[5] - 1.).abs() < 1e-4, "{w:?}");
         assert_eq!(weights_1d(&[[0., 0.], [1., 0.], [2., 0.]], 1.5)[..4], [0., 0.5, 0.5, 0.]);
     }

@@ -72,6 +72,11 @@ struct Parts {
     triggers: Vec<(Isometry3<f32>, SharedShape)>,
 }
 
+pub(crate) fn prepare() {
+    for (_, shape) in shapes().values().flat_map(|p| &p.all) {
+        sl_physics::prepare(shape);
+    }
+}
 fn shapes() -> &'static HashMap<i64, Parts> {
     static DATA: OnceLock<HashMap<i64, Parts>> = OnceLock::new();
     DATA.get_or_init(|| {

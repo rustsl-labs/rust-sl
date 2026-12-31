@@ -359,7 +359,7 @@ pub(super) struct Gun {
 pub(crate) fn autosync(serial: u16, kind: ItemType, index: u8, data: &[u8]) -> NetworkWriter {
     let n = data.len() + 1;
     let mut w = NetworkWriter::with_capacity(n + 8);
-    w.write_u16(message_id(AUTOSYNC));
+    w.write_u16(const { message_id(AUTOSYNC) });
     w.write_u16(serial);
     w.write_u8(kind as u8);
     w.write_u8(n.min(255) as u8);
@@ -407,7 +407,7 @@ impl Gun {
     }
     fn code(&self, world: &World, srv: &mut Server) {
         let mut w = NetworkWriter::with_capacity(8);
-        w.write_u16(message_id(CODE));
+        w.write_u16(const { message_id(CODE) });
         w.write_u16(self.serial);
         w.write_u32(self.code);
         world.send_to_ready(srv, w.as_slice());
@@ -967,7 +967,7 @@ impl World {
         use ItemType::*;
         let db = &self.inventory.guns;
         let mut codes = NetworkWriter::new();
-        codes.write_u16(message_id(PACK));
+        codes.write_u16(const { message_id(PACK) });
         codes.write_i32(db.order.len() as i32);
         let headed = |header| {
             let mut w = NetworkWriter::new();

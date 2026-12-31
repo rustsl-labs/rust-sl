@@ -33,6 +33,9 @@ impl<G: Game> EntityStore for ServerApp<G> {
     fn on_spawned(&mut self, identity: &sl_core::Identity) {
         self.game.on_spawned(identity)
     }
+    fn changed(&mut self, ids: &mut Vec<u32>) -> bool {
+        self.game.changed(ids)
+    }
     fn has_changes(&self, n: u32, c: usize) -> bool {
         self.game.has_changes(n, c)
     }

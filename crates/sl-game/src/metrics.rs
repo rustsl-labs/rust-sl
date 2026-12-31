@@ -138,6 +138,10 @@ impl World {
     /// ServerOnRoundStartTriggered, before the roles are assigned.
     pub(crate) fn metrics_round_started(&mut self) {
         self.metrics.active = true;
+        // Rounds that restart without an end keep what they collected for the next file, if there is ever going to be one.
+        if !self.auth.config.save_metrics {
+            self.metrics.collected.clear();
+        }
         for id in self.hub_ids() {
             let Some((opt_out, weights)) = self.sessions.get(&id).and_then(|s| s.settings.spawn.as_ref()) else {
                 continue;

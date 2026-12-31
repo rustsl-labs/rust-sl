@@ -3,7 +3,7 @@ use crate::stable_hash;
 
 /// Pass the weaver's complete signature, including return type, declaring
 /// type, method name and comma-separated parameter types.
-pub fn function_hash(function_full_name: &str) -> u16 {
+pub const fn function_hash(function_full_name: &str) -> u16 {
     stable_hash(function_full_name) as u16
 }
 

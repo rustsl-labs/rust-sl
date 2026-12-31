@@ -214,6 +214,12 @@ impl PlayerEffectsController {
     }
     /// Writes an intensity and its SyncList operation.
     fn store(&mut self, index: usize, intensity: u8) {
+        // MaxIntensity of Scp1853 and FogControl.
+        let intensity = intensity.min(match index {
+            0 => 20,
+            41 => 13,
+            _ => u8::MAX,
+        });
         if self.values[index] != intensity && effect_available(index, self.holiday) {
             self.values[index] = intensity;
             self.changes.push(ListOp::Set(effect_position(index, self.holiday) as u32, intensity));

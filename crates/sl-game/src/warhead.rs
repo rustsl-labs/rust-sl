@@ -600,9 +600,9 @@ impl World {
                 let delay = if enabled { 1. } else { 1.35 };
                 let by = Player(player);
                 if self.uptime - self.warhead.last_switch >= delay {
+                    self.warhead.last_switch = self.uptime;
                     let asked = ask!(self, srv, PlayerUsingWarheadLever { player: by, enabled: !enabled });
                     let Some(enabled) = asked.map(|e| e.enabled) else { return true };
-                    self.warhead.last_switch = self.uptime;
                     self.edit::<WarheadPanel>(target, panel.component, 1).enabled = enabled;
                     tell!(self, srv, PlayerUsedWarheadLever { player: by, enabled });
                     let state = if enabled { "True" } else { "False" };

@@ -1,22 +1,42 @@
 //! Server socket loop. Ports `LiteNetManager.cs` receive path (`HandleMessageReceived`),
 //! connection request lifecycle (`ConnectionRequest.cs`, `OnConnectionSolved`), the logic
-//! thread (`UpdateLogic`) and the SCP:SL A2S query hook — as one tokio actor task.
+//! thread (`UpdateLogic`) and the SCP:SL A2S query hook.
+//!
+//! The game says when a frame begins and ends. At its beginning the datagrams that have arrived are read, at its end the
+//! messages of the frame leave together, in as few datagrams as they fit in. While it waits for the next one, it looks after
+//! the sockets every `POLL`, for pings, acknowledgements and lost packets. All of that happens on the thread of the game: to
+//! wake another one costs more than what there is to do. Only when the game is late or sleeps, a thread of its own takes over.
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
 use crate::a2s;
-use crate::consts::{MAX_PACKET_SIZE, POSSIBLE_MTU, PROTOCOL_ID};
+use crate::channel::MOST_WAIT;
+use crate::consts::{POSSIBLE_MTU, PROTOCOL_ID};
+use crate::socket::Socket;
+
+/// How often somebody looks after the sockets while there are peers.
+const POLL: Duration = Duration::from_millis(4);
+/// How late the game may be before the other thread takes over.
+const LATE: Duration = Duration::from_millis(15);
+/// How long that thread sleeps at a time while the game does everything.
+const WATCH: Duration = Duration::from_millis(100);
+/// Without peers it waits for a datagram, and this long at most.
+const QUIET: Duration = Duration::from_millis(500);
 
 /// Hard caps against spoofed-source floods (the C# has none).
 const MAX_PENDING_REQUESTS: usize = 4096;
-const MAX_A2S_CHALLENGES: usize = 16384;
-const A2S_CHALLENGE_TTL: Duration = Duration::from_secs(4);
+/// How many peers may stay around only to be told until they confirm it that they are rejected.
+const MAX_REJECTED: usize = 256;
+/// How many datagrams of strangers get an answer in one look at the sockets.
+const MAX_ANSWERS: usize = 256;
+/// How long the challenge of an A2S query is valid, once or twice.
+const A2S_CHALLENGE_TTL: u64 = 4;
 use crate::packet::{self as pk, ConnectRequestPacket, DeliveryMethod, DisconnectReason, PacketProperty};
 use crate::peer::{ConnectRequestResult, ConnectionState, Peer, PeerConfig, PeerId, ShutdownResult, UpdateAction};
 
@@ -28,7 +48,6 @@ pub struct NetConfig {
     pub bind_v4: Ipv4Addr,
     pub bind_v6: Option<Ipv6Addr>,
     pub port: u16,
-    pub update_time_ms: u64,
     pub ping_interval_ms: u32,
     pub disconnect_timeout_ms: u32,
     pub channels_count: u8,
@@ -45,7 +64,6 @@ impl Default for NetConfig {
             bind_v4: Ipv4Addr::UNSPECIFIED,
             bind_v6: Some(Ipv6Addr::UNSPECIFIED),
             port: 7777,
-            update_time_ms: 5,
             ping_interval_ms: 1000,
             disconnect_timeout_ms: 5000,
             channels_count: 6,
@@ -82,82 +100,151 @@ pub struct PeerInfo {
     pub mtu: usize,
 }
 
-enum Command {
-    Send { peer: PeerId, channel: u8, method: DeliveryMethod, data: Arc<[u8]> },
-    SendMany { peers: Vec<PeerId>, channel: u8, method: DeliveryMethod, data: Arc<[u8]> },
-    Disconnect { peer: PeerId, data: Vec<u8> },
-    Accept { id: RequestId, reply: Option<oneshot::Sender<Option<PeerId>>> },
-    Reject { id: RequestId, data: Vec<u8>, force: bool },
-    PeerInfo { peer: PeerId, reply: oneshot::Sender<Option<PeerInfo>> },
-    ConnectedCount { reply: oneshot::Sender<usize> },
-    PendingRequests { reply: oneshot::Sender<usize> },
-    Stop,
+struct Shared {
+    manager: Mutex<NetManager>,
+    started: Instant,
+    /// When the game looks after the sockets next, in microseconds after `started`.
+    next_look: AtomicU64,
+    /// The sockets are gone and nobody will answer.
+    over: AtomicBool,
+}
+impl Shared {
+    /// A panic elsewhere does not make the data any worse.
+    fn manager(&self) -> MutexGuard<'_, NetManager> {
+        self.manager.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// The next look of the game is at `time`.
+    fn covers_until(&self, time: Instant) {
+        self.next_look.store(time.saturating_duration_since(self.started).as_micros() as u64, Ordering::Relaxed);
+    }
+    /// How long the game has been late with that.
+    fn late(&self, now: Instant) -> Duration {
+        let next = Duration::from_micros(self.next_look.load(Ordering::Relaxed));
+        now.saturating_duration_since(self.started).saturating_sub(next)
+    }
+    fn stop(&self) {
+        if self.over.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        // graceful: tell every connected peer we are leaving
+        let mut manager = self.manager();
+        for p in manager.peers.iter_mut().flatten() {
+            if p.state == ConnectionState::Connected {
+                p.shutdown(&[], false);
+            }
+        }
+        manager.collect_outboxes();
+        manager.transmit();
+    }
 }
 
-/// `NetPeer.Ping` by peer id, for synchronous readers.
-type Pings = Arc<std::sync::RwLock<Vec<i32>>>;
+/// Ends the thread with the last handle.
+struct Owner(Arc<Shared>);
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
 
-/// Cloneable handle to the manager task.
+/// Cloneable handle to the transport.
 #[derive(Clone)]
-pub struct NetHandle {
-    tx: mpsc::UnboundedSender<Command>,
-    pings: Pings,
-}
+pub struct NetHandle(Arc<Owner>);
 
 impl NetHandle {
-    /// Queue `data` on `peer`. Errors (not connected / too big) are logged by the task,
-    /// matching `LiteNetLib4MirrorServer.Send` swallowing exceptions.
-    pub fn send(&self, peer: PeerId, channel: u8, method: DeliveryMethod, data: impl Into<Arc<[u8]>>) {
-        let _ = self.tx.send(Command::Send { peer, channel, method, data: data.into() });
+    /// Does something with the manager, unless it is over.
+    fn with<R: Default>(&self, what: impl FnOnce(&mut NetManager) -> R) -> R {
+        let shared = &self.0 .0;
+        if shared.over.load(Ordering::Relaxed) {
+            return R::default();
+        }
+        what(&mut shared.manager())
     }
-    pub fn send_many(&self, peers: Vec<PeerId>, channel: u8, method: DeliveryMethod, data: impl Into<Arc<[u8]>>) {
-        let _ = self.tx.send(Command::SendMany { peers, channel, method, data: data.into() });
+    /// The same for something whose answer leaves at once.
+    fn at_once<R: Default>(&self, what: impl FnOnce(&mut NetManager) -> R) -> R {
+        self.with(|manager| {
+            manager.now = Instant::now();
+            let result = what(manager);
+            manager.collect_outboxes();
+            manager.transmit();
+            result
+        })
+    }
+    /// The start of a frame: what has arrived by now becomes events.
+    pub fn begin_frame(&self) {
+        let now = Instant::now();
+        self.0 .0.covers_until(now);
+        self.with(|manager| {
+            manager.receive(now);
+            manager.transmit();
+        });
+    }
+    /// The end of a frame: what was sent during it leaves.
+    pub fn end_frame(&self) {
+        let now = Instant::now();
+        self.0 .0.covers_until(now);
+        self.with(|manager| manager.look(now, true));
+    }
+    /// Waits for the next frame and looks after the sockets in the meantime.
+    pub fn wait_until(&self, time: Instant) {
+        loop {
+            let left = time.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            // Without peers, whatever arrives can wait for the next frame.
+            let step = if left > POLL * 3 / 2 && self.with(|manager| manager.has_peers()) { POLL } else { left };
+            self.0 .0.covers_until(Instant::now() + step);
+            std::thread::sleep(step);
+            if step == left {
+                return;
+            }
+            self.with(|manager| manager.look(Instant::now(), false));
+        }
+    }
+    /// Queue `data` on `peer` until the end of the frame. Errors (not connected / too big) are logged, matching
+    /// `LiteNetLib4MirrorServer.Send` swallowing exceptions.
+    pub fn send(&self, peer: PeerId, channel: u8, method: DeliveryMethod, data: impl AsRef<[u8]>) {
+        let (data, header) = (data.as_ref(), Peer::header_size(method));
+        let mut packet = Vec::with_capacity(header + data.len());
+        packet.resize(header, 0);
+        packet.extend_from_slice(data);
+        self.with(|manager| manager.send_to(peer, channel, method, packet));
     }
     pub fn disconnect(&self, peer: PeerId, data: Vec<u8>) {
-        let _ = self.tx.send(Command::Disconnect { peer, data });
-    }
-    pub fn accept(&self, id: RequestId) {
-        let _ = self.tx.send(Command::Accept { id, reply: None });
+        self.at_once(|manager| {
+            manager.disconnect_peer(peer, DisconnectReason::DisconnectPeerCalled, false, &data, Vec::new());
+        });
     }
     /// Accept and get the new peer id (`ConnectionRequest.Accept()` return value).
-    pub async fn accept_wait(&self, id: RequestId) -> Option<PeerId> {
-        let (reply, rx) = oneshot::channel();
-        self.tx.send(Command::Accept { id, reply: Some(reply) }).ok()?;
-        rx.await.ok().flatten()
+    pub fn accept(&self, id: RequestId) -> Option<PeerId> {
+        self.at_once(|manager| manager.solve(id, Solve::Accept))
     }
     /// `Reject` (peer kept to resend Disconnect until acked).
     pub fn reject(&self, id: RequestId, data: Vec<u8>) {
-        let _ = self.tx.send(Command::Reject { id, data, force: false });
+        self.at_once(|manager| manager.solve(id, Solve::Reject(data)));
     }
     /// `RejectForce` (single Disconnect datagram, no state kept).
     pub fn reject_force(&self, id: RequestId, data: Vec<u8>) {
-        let _ = self.tx.send(Command::Reject { id, data, force: true });
+        self.at_once(|manager| manager.solve(id, Solve::RejectForce(data)));
     }
     /// `LiteNetLib4MirrorServer.Peers[peer].Ping` in milliseconds.
     pub fn peer_ping(&self, peer: PeerId) -> Option<i32> {
-        self.pings.read().ok()?.get(usize::try_from(peer).ok()?).copied()
+        self.with(|manager| manager.peer(peer).map(Peer::ping))
     }
-    pub async fn peer_info(&self, peer: PeerId) -> Option<PeerInfo> {
-        let (reply, rx) = oneshot::channel();
-        self.tx.send(Command::PeerInfo { peer, reply }).ok()?;
-        rx.await.ok().flatten()
+    pub fn peer_info(&self, peer: PeerId) -> Option<PeerInfo> {
+        self.with(|manager| {
+            let info = |p: &Peer| PeerInfo { addr: p.addr, ping: p.ping(), rtt: p.round_trip_time(), mtu: p.mtu() };
+            manager.peer(peer).map(info)
+        })
     }
-    pub async fn connected_count(&self) -> usize {
-        let (reply, rx) = oneshot::channel();
-        if self.tx.send(Command::ConnectedCount { reply }).is_err() {
-            return 0;
-        }
-        rx.await.unwrap_or(0)
+    pub fn connected_count(&self) -> usize {
+        self.with(|manager| manager.connected)
     }
-    pub async fn pending_requests(&self) -> usize {
-        let (reply, rx) = oneshot::channel();
-        if self.tx.send(Command::PendingRequests { reply }).is_err() {
-            return 0;
-        }
-        rx.await.unwrap_or(0)
+    pub fn pending_requests(&self) -> usize {
+        self.with(|manager| manager.requests.len())
     }
     pub fn stop(&self) {
-        let _ = self.tx.send(Command::Stop);
+        self.0 .0.stop();
     }
 }
 
@@ -168,8 +255,8 @@ struct PendingRequest {
 pub struct NetManager {
     cfg: NetConfig,
     peer_cfg: PeerConfig,
-    sock4: UdpSocket,
-    sock6: Option<UdpSocket>,
+    sock4: Socket,
+    sock6: Option<Socket>,
     peers: Vec<Option<Peer>>,
     by_addr: HashMap<SocketAddr, PeerId>,
     free_ids: VecDeque<PeerId>,
@@ -178,25 +265,43 @@ pub struct NetManager {
     requests: HashMap<SocketAddr, PendingRequest>,
     request_ids: HashMap<RequestId, SocketAddr>,
     next_request: RequestId,
-    challenges: HashMap<SocketAddr, (u32, Instant)>,
+    /// What the challenges of A2S queries are made of. To remember them would take room for every address somebody makes up.
+    a2s_secret: std::hash::RandomState,
+    started: Instant,
+    /// How many strangers have had an answer in this look at the sockets.
+    answered: usize,
     events: mpsc::UnboundedSender<NetEvent>,
-    cmds: mpsc::UnboundedReceiver<Command>,
-    out: Vec<(SocketAddr, Vec<u8>)>,
-    pings: Pings,
+    /// What has to leave, and since when.
+    out: Vec<(SocketAddr, Vec<u8>, Instant)>,
+    /// Whether some of it waits for the system to have room, and when that was last so. Nothing counts as lost for having waited
+    /// here: to send it again would only make the queue longer.
+    waits: bool,
+    jammed: Option<Instant>,
+    /// What just arrived, one after the other, and who sent how much of it. Only in use within `receive`.
+    arrived: (Vec<u8>, Vec<(SocketAddr, usize)>),
+    /// Of the last look at the sockets.
+    now: Instant,
 }
 
 impl NetManager {
-    /// Binds sockets and spawns the actor. Returns the command handle and event stream.
+    /// Binds sockets and starts the thread. Returns the command handle and event stream.
     pub async fn start(cfg: NetConfig) -> std::io::Result<(NetHandle, mpsc::UnboundedReceiver<NetEvent>)> {
-        let (manager, handle, events) = Self::bind(cfg)?;
-        tokio::spawn(manager.run());
-        Ok((handle, events))
+        let (manager, events) = Self::bind(cfg)?;
+        let shared = Arc::new(Shared {
+            manager: Mutex::new(manager),
+            started: Instant::now(),
+            next_look: AtomicU64::new(0),
+            over: AtomicBool::new(false),
+        });
+        let of_thread = Arc::downgrade(&shared);
+        std::thread::Builder::new().name("network".into()).spawn(move || Self::stand_in(&of_thread))?;
+        Ok((NetHandle(Arc::new(Owner(shared))), events))
     }
 
-    fn bind(cfg: NetConfig) -> std::io::Result<(Self, NetHandle, mpsc::UnboundedReceiver<NetEvent>)> {
-        let sock4 = bind_udp(SocketAddr::new(IpAddr::V4(cfg.bind_v4), cfg.port))?;
+    fn bind(cfg: NetConfig) -> std::io::Result<(Self, mpsc::UnboundedReceiver<NetEvent>)> {
+        let sock4 = Socket::bind(SocketAddr::new(IpAddr::V4(cfg.bind_v4), cfg.port))?;
         let sock6 = match cfg.bind_v6 {
-            Some(a) => match bind_udp(SocketAddr::new(IpAddr::V6(a), cfg.port)) {
+            Some(a) => match Socket::bind(SocketAddr::new(IpAddr::V6(a), cfg.port)) {
                 Ok(s) => Some(s),
                 Err(e) => {
                     tracing::warn!("IPv6 bind failed, continuing IPv4-only: {e}");
@@ -205,16 +310,14 @@ impl NetManager {
             },
             None => None,
         };
-        let (ctx, crx) = mpsc::unbounded_channel();
-        let (etx, erx) = mpsc::unbounded_channel();
+        let (events, receiver) = mpsc::unbounded_channel();
         let peer_cfg = PeerConfig {
             channels_count: cfg.channels_count,
             mtu_discovery: cfg.mtu_discovery,
             mtu_override: cfg.mtu_override,
             max_fragments: cfg.max_fragments,
         };
-        let pings = Pings::default();
-        let mgr = NetManager {
+        let manager = NetManager {
             cfg,
             peer_cfg,
             sock4,
@@ -227,90 +330,120 @@ impl NetManager {
             requests: HashMap::new(),
             request_ids: HashMap::new(),
             next_request: 1,
-            challenges: HashMap::new(),
-            events: etx,
-            cmds: crx,
+            a2s_secret: Default::default(),
+            started: Instant::now(),
+            answered: 0,
+            events,
             out: Vec::new(),
-            pings: pings.clone(),
+            waits: false,
+            jammed: None,
+            arrived: Default::default(),
+            now: Instant::now(),
         };
-        Ok((mgr, NetHandle { tx: ctx, pings }, erx))
+        Ok((manager, receiver))
     }
 
-    async fn run(mut self) {
-        // One byte over the max so oversize datagrams are detectable and dropped
-        // (LiteNetLib's receive buffer is exactly MaxPacketSize).
-        let mut buf4 = vec![0u8; MAX_PACKET_SIZE + 1];
-        let mut buf6 = vec![0u8; MAX_PACKET_SIZE + 1];
-        let mut tick = tokio::time::interval(Duration::from_millis(self.cfg.update_time_ms));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut last = Instant::now();
-        loop {
-            tokio::select! {
-                r = self.sock4.recv_from(&mut buf4) => match r {
-                    Ok((n, from)) if n <= MAX_PACKET_SIZE => self.on_datagram(buf4[..n].to_vec(), from),
-                    Ok(_) => {}
-                    Err(e) => tracing::debug!("recv v4: {e}"),
-                },
-                r = recv_opt(&self.sock6, &mut buf6) => match r {
-                    Ok((n, from)) if n <= MAX_PACKET_SIZE => self.on_datagram(buf6[..n].to_vec(), from),
-                    Ok(_) => {}
-                    Err(e) => tracing::debug!("recv v6: {e}"),
-                },
-                _ = tick.tick() => {
-                    let now = Instant::now();
-                    let dt = (now - last).as_secs_f32() * 1000.0;
-                    last = now;
-                    self.update(dt.max(0.001), now);
-                }
-                c = self.cmds.recv() => match c {
-                    Some(Command::Stop) | None => break,
-                    Some(c) => self.on_command(c),
-                },
+    /// Looks after the sockets whenever the game does not, until the last handle is gone.
+    fn stand_in(shared: &std::sync::Weak<Shared>) {
+        crate::precise_timers();
+        while let Some(shared) = shared.upgrade() {
+            if shared.over.load(Ordering::Relaxed) {
+                return;
             }
-            self.flush().await;
-        }
-        // graceful: tell every connected peer we are leaving
-        for p in self.peers.iter_mut().flatten() {
-            if p.state == ConnectionState::Connected {
-                p.shutdown(&[], false);
+            let now = Instant::now();
+            if shared.late(now) < LATE {
+                drop(shared);
+                std::thread::sleep(WATCH);
+                continue;
+            }
+            let mut manager = shared.manager();
+            manager.look(now, false);
+            if manager.has_peers() || !manager.requests.is_empty() {
+                drop(manager);
+                drop(shared);
+                std::thread::sleep(POLL);
+            } else {
+                let sockets = manager.sockets();
+                drop(manager);
+                crate::socket::wait(&sockets, QUIET);
             }
         }
-        self.collect_outboxes();
-        self.flush().await;
     }
 
-    fn update(&mut self, dt: f32, now: Instant) {
+    fn sockets(&self) -> Vec<crate::socket::Watched> {
+        std::iter::once(&self.sock4).chain(&self.sock6).map(Socket::watched).collect()
+    }
+    fn has_peers(&self) -> bool {
+        !self.by_addr.is_empty()
+    }
+    fn peer(&self, id: PeerId) -> Option<&Peer> {
+        self.peers.get(usize::try_from(id).ok()?)?.as_ref()
+    }
+
+    /// Reads what has arrived, does what is due, and at the end of a frame sends everything.
+    fn look(&mut self, now: Instant, frame: bool) {
+        self.receive(now);
+        self.update(now, frame);
+        self.transmit();
+    }
+
+    /// Reads and handles whatever has arrived.
+    fn receive(&mut self, now: Instant) {
+        self.now = now;
+        self.answered = 0;
+        let (mut bytes, mut senders) = std::mem::take(&mut self.arrived);
+        for socket in std::iter::once(&mut self.sock4).chain(&mut self.sock6) {
+            socket.receive(|data, from| {
+                bytes.extend_from_slice(data);
+                senders.push((from, data.len()));
+            });
+        }
+        let mut start = 0;
+        for (from, length) in senders.drain(..) {
+            self.on_datagram(&bytes[start..start + length], from, now);
+            start += length;
+        }
+        bytes.clear();
+        self.arrived = (bytes, senders);
+    }
+
+    /// The peers that something is due for, or at the end of a frame all of them.
+    fn update(&mut self, now: Instant, all: bool) {
         let timeout = self.cfg.disconnect_timeout_ms as f32;
         let ping = self.cfg.ping_interval_ms as f32;
         let mut remove = Vec::new();
-        let mut timed_out = Vec::new();
+        let (mut timed_out, mut misused) = (Vec::new(), Vec::new());
         for p in self.peers.iter_mut().flatten() {
+            if !all && now < p.due {
+                continue;
+            }
             if p.state == ConnectionState::Disconnected && p.time_since_last_packet > timeout {
                 remove.push(p.id);
                 continue;
             }
-            if let UpdateAction::Timeout = p.update(dt, now, timeout, ping) {
+            p.jammed = self.jammed;
+            if let UpdateAction::Timeout = p.update(now, timeout, ping) {
                 timed_out.push(p.id);
+            } else if p.misuse.is_some() {
+                misused.push(p.id);
             }
-        }
-        if let Ok(mut pings) = self.pings.write() {
-            pings.clear();
-            pings.extend(self.peers.iter().map(|p| p.as_ref().map_or(0, Peer::ping)));
         }
         for id in timed_out {
             self.disconnect_peer(id, DisconnectReason::Timeout, true, &[], Vec::new());
         }
+        for id in misused {
+            self.end_misuse(id);
+        }
         for id in remove {
             self.remove_peer(id);
         }
-        self.challenges.retain(|_, (_, t)| now.duration_since(*t) < A2S_CHALLENGE_TTL);
         self.collect_outboxes();
     }
 
     fn collect_outboxes(&mut self) {
         for p in self.peers.iter_mut().flatten() {
             for d in p.outbox.drain(..) {
-                self.out.push((p.addr, d));
+                self.out.push((p.addr, d, self.now));
             }
             for d in p.inbox.drain(..) {
                 let _ = self.events.send(NetEvent::Receive { peer: p.id, channel: d.channel, method: d.method, data: d.data });
@@ -321,7 +454,7 @@ impl NetManager {
     fn drain_peer(&mut self, id: PeerId) {
         if let Some(Some(p)) = self.peers.get_mut(id as usize) {
             for d in p.outbox.drain(..) {
-                self.out.push((p.addr, d));
+                self.out.push((p.addr, d, self.now));
             }
             for d in p.inbox.drain(..) {
                 let _ = self.events.send(NetEvent::Receive { peer: p.id, channel: d.channel, method: d.method, data: d.data });
@@ -329,23 +462,53 @@ impl NetManager {
         }
     }
 
-    /// Non-blocking send of everything queued. A full socket buffer drops the datagram
-    /// (UDP semantics; reliable channels resend) instead of stalling the actor.
-    async fn flush(&mut self) {
-        for (addr, data) in self.out.drain(..) {
-            let sock = match (addr, &self.sock6) {
-                (SocketAddr::V6(_), Some(s6)) => s6,
-                _ => &self.sock4,
-            };
-            if let Err(e) = sock.try_send_to(&data, addr) {
-                tracing::trace!("send to {addr}: {e}");
+    /// Sends everything queued. The network may be slower than the server: what the system has no room for waits for the next
+    /// look at the sockets.
+    fn transmit(&mut self) {
+        let out = &mut self.out;
+        for (socket, v6) in std::iter::once((&mut self.sock4, false)).chain(self.sock6.as_mut().map(|s| (s, true))) {
+            if out.is_empty() {
+                break;
             }
+            let mine = |to: &SocketAddr| to.is_ipv6() == v6;
+            let mut sent = socket.send(out.iter().filter(|(to, ..)| mine(to)).map(|(to, data, _)| (&data[..], *to)));
+            if sent == out.len() {
+                out.clear();
+            } else {
+                out.retain(|(to, ..)| {
+                    let gone = sent > 0 && mine(to);
+                    sent -= usize::from(gone);
+                    !gone
+                });
+            }
+        }
+        // What has waited for too long is lost, and the reliable channels send theirs again.
+        let old = out.partition_point(|(_, _, since)| self.now.saturating_duration_since(*since) >= MOST_WAIT);
+        out.drain(..old);
+        let waits = !out.is_empty();
+        if std::mem::replace(&mut self.waits, waits) || waits {
+            self.jammed = Some(self.now);
         }
     }
 
     #[inline]
     fn raw(&mut self, addr: SocketAddr, data: Vec<u8>) {
-        self.out.push((addr, data));
+        self.out.push((addr, data, self.now));
+    }
+    /// An answer to somebody without a connection. Whoever sends rubbish by the thousand does not get as much back, for the
+    /// address may be that of somebody else.
+    fn answer(&mut self, addr: SocketAddr, data: Vec<u8>) {
+        self.answered += 1;
+        if self.answered <= MAX_ANSWERS {
+            self.raw(addr, data);
+        }
+    }
+    fn end_misuse(&mut self, id: PeerId) {
+        let Some(Some(p)) = self.peers.get_mut(id as usize) else { return };
+        if let Some(why) = p.misuse.take() {
+            tracing::warn!("Disconnecting peer {id}: {why}.");
+            self.disconnect_peer(id, DisconnectReason::DisconnectPeerCalled, false, &[], Vec::new());
+        }
     }
 
     fn next_peer_id(&mut self) -> PeerId {
@@ -357,7 +520,8 @@ impl NetManager {
         id
     }
 
-    fn add_peer(&mut self, p: Peer) {
+    fn add_peer(&mut self, mut p: Peer) {
+        p.begin(self.now);
         let id = p.id as usize;
         if id >= self.peers.len() {
             self.peers.resize_with((id + 1).next_power_of_two().max(32), || None);
@@ -389,48 +553,9 @@ impl NetManager {
         let _ = self.events.send(NetEvent::Disconnected { peer: id, reason, data: event_data });
     }
 
-    fn on_command(&mut self, c: Command) {
-        match c {
-            Command::Send { peer, channel, method, data } => self.send_to(peer, channel, method, &data),
-            Command::SendMany { peers, channel, method, data } => {
-                for p in peers {
-                    self.send_to(p, channel, method, &data);
-                }
-            }
-            Command::Disconnect { peer, data } => {
-                self.disconnect_peer(peer, DisconnectReason::DisconnectPeerCalled, false, &data, Vec::new())
-            }
-            Command::Accept { id, reply } => {
-                let r = self.solve(id, Solve::Accept);
-                if let Some(tx) = reply {
-                    let _ = tx.send(r);
-                }
-            }
-            Command::Reject { id, data, force } => {
-                self.solve(id, if force { Solve::RejectForce(data) } else { Solve::Reject(data) });
-            }
-            Command::PeerInfo { peer, reply } => {
-                let info = self.peers.get(peer as usize).and_then(|p| p.as_ref()).map(|p| PeerInfo {
-                    addr: p.addr,
-                    ping: p.ping(),
-                    rtt: p.round_trip_time(),
-                    mtu: p.mtu(),
-                });
-                let _ = reply.send(info);
-            }
-            Command::ConnectedCount { reply } => {
-                let _ = reply.send(self.connected);
-            }
-            Command::PendingRequests { reply } => {
-                let _ = reply.send(self.requests.len());
-            }
-            Command::Stop => {}
-        }
-    }
-
-    fn send_to(&mut self, peer: PeerId, channel: u8, method: DeliveryMethod, data: &[u8]) {
+    fn send_to(&mut self, peer: PeerId, channel: u8, method: DeliveryMethod, packet: Vec<u8>) {
         if let Some(Some(p)) = self.peers.get_mut(peer as usize) {
-            if let Err(e) = p.send(data, channel, method) {
+            if let Err(e) = p.send(packet, channel, method) {
                 tracing::debug!("send to peer {peer} failed: {e}");
             }
         }
@@ -457,6 +582,12 @@ impl NetManager {
             Solve::Reject(data) => {
                 if let Some(&existing) = self.by_addr.get(&addr) {
                     return Some(existing);
+                }
+                if self.by_addr.len().saturating_sub(self.connected) >= MAX_REJECTED {
+                    let mut once = pk::make_disconnect(pkt.connection_number, pkt.connection_time, &[]);
+                    once.extend_from_slice(&data);
+                    self.raw(addr, once);
+                    return None;
                 }
                 let pid = self.next_peer_id();
                 let p = Peer::rejected(pid, addr, &pkt, &data, &self.peer_cfg);
@@ -521,19 +652,20 @@ impl NetManager {
     }
 
     /// `HandleMessageReceived`.
-    fn on_datagram(&mut self, p: Vec<u8>, from: SocketAddr) {
+    fn on_datagram(&mut self, p: &[u8], from: SocketAddr, now: Instant) {
+        self.now = now;
         if p.is_empty() {
             return;
         }
-        if !pk::verify(&p) {
-            self.on_unverified(&p, from);
+        if !pk::verify(p) {
+            self.on_unverified(p, from);
             return;
         }
-        let prop = PacketProperty::from_u8(pk::property(&p)).unwrap();
+        let prop = PacketProperty::from_u8(pk::property(p)).unwrap();
         match prop {
             PacketProperty::ConnectRequest => {
-                if ConnectRequestPacket::protocol_id(&p) != PROTOCOL_ID {
-                    self.raw(from, pk::new_packet(PacketProperty::InvalidProtocol, 0));
+                if ConnectRequestPacket::protocol_id(p) != PROTOCOL_ID {
+                    self.answer(from, pk::new_packet(PacketProperty::InvalidProtocol, 0));
                     return;
                 }
             }
@@ -544,14 +676,14 @@ impl NetManager {
         let existing = self.by_addr.get(&from).copied();
         match prop {
             PacketProperty::ConnectRequest => {
-                if let Some(req) = ConnectRequestPacket::parse(&p) {
+                if let Some(req) = ConnectRequestPacket::parse(p) {
                     self.process_connect_request(from, existing, req);
                 }
             }
             PacketProperty::PeerNotFound => match existing {
                 Some(pid) => {
                     let p_ref = self.peers[pid as usize].as_mut().unwrap();
-                    if p_ref.state == ConnectionState::Connected {
+                    if p_ref.state == ConnectionState::Connected && !p_ref.is_there() {
                         if p.len() == 1 {
                             p_ref.reset_mtu_external(&self.peer_cfg);
                             let pkt = pk::make_network_changed(p_ref.connect_time, p_ref.connect_num, p_ref.remote_id);
@@ -566,30 +698,30 @@ impl NetManager {
                         // AllowPeerAddressChange is false on the server.
                         let mut r = pk::new_packet(PacketProperty::PeerNotFound, 1);
                         r[1] = 1;
-                        self.raw(from, r);
+                        self.answer(from, r);
                     }
                 }
             },
             PacketProperty::InvalidProtocol | PacketProperty::ConnectAccept => {}
             PacketProperty::Disconnect => {
                 if let Some(pid) = existing {
-                    let valid = self.peers[pid as usize].as_ref().unwrap().is_valid_disconnect(&p);
+                    let valid = self.peers[pid as usize].as_ref().unwrap().is_valid_disconnect(p);
                     if !valid {
                         return;
                     }
                     self.disconnect_peer(pid, DisconnectReason::RemoteConnectionClose, true, &[], p[9..].to_vec());
                 }
-                self.raw(from, pk::new_packet(PacketProperty::ShutdownOk, 0));
+                self.answer(from, pk::new_packet(PacketProperty::ShutdownOk, 0));
             }
             _ => match existing {
                 Some(pid) => {
-                    let now = Instant::now();
                     if let Some(Some(peer)) = self.peers.get_mut(pid as usize) {
                         peer.process_packet(p, now, &self.peer_cfg);
                     }
                     self.drain_peer(pid);
+                    self.end_misuse(pid);
                 }
-                None => self.raw(from, pk::new_packet(PacketProperty::PeerNotFound, 0)),
+                None => self.answer(from, pk::new_packet(PacketProperty::PeerNotFound, 0)),
             },
         }
     }
@@ -600,28 +732,18 @@ impl NetManager {
         if !p.starts_with(&[0xFF, 0xFF, 0xFF, 0xFF, a2s::A2S_INFO_HEADER]) {
             return;
         }
-        let now = Instant::now();
-        if self.challenges.get(&from).is_some_and(|(_, t)| now.duration_since(*t) >= A2S_CHALLENGE_TTL) {
-            self.challenges.remove(&from);
+        let now = self.started.elapsed().as_secs() / A2S_CHALLENGE_TTL;
+        let given = a2s::extract_challenge(p);
+        if given.is_some() && (given == Some(self.a2s_challenge(from, now)) || given == now.checked_sub(1).map(|before| self.a2s_challenge(from, before))) {
+            self.answer(from, info());
+        } else {
+            self.answer(from, a2s::challenge_packet(self.a2s_challenge(from, now)));
         }
-        if let Some(&(challenge, _)) = self.challenges.get(&from) {
-            if a2s::extract_challenge(p) == Some(challenge) {
-                self.challenges.remove(&from);
-                self.raw(from, info());
-            } else {
-                tracing::debug!("[NM] DataReceived: bad! Expected Challenge was not received.");
-            }
-            return;
-        }
-        if self.challenges.len() >= MAX_A2S_CHALLENGES {
-            self.challenges.retain(|_, (_, t)| now.duration_since(*t) < A2S_CHALLENGE_TTL);
-            if self.challenges.len() >= MAX_A2S_CHALLENGES {
-                return;
-            }
-        }
-        let challenge: u32 = rand::random::<u32>() & 0x7FFF_FFFF; // Random.Next(): non-negative int
-        self.challenges.insert(from, (challenge, now));
-        self.raw(from, a2s::challenge_packet(challenge));
+    }
+    /// Like Random.Next(), never negative.
+    fn a2s_challenge(&self, from: SocketAddr, time: u64) -> u32 {
+        use std::hash::BuildHasher;
+        self.a2s_secret.hash_one((from, time)) as u32 & 0x7FFF_FFFF
     }
 }
 
@@ -629,57 +751,6 @@ enum Solve {
     Accept,
     Reject(Vec<u8>),
     RejectForce(Vec<u8>),
-}
-
-async fn recv_opt(s: &Option<UdpSocket>, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
-    match s {
-        Some(s) => s.recv_from(buf).await,
-        None => std::future::pending().await,
-    }
-}
-
-/// UDP socket with LiteNetLib's options: 1 MiB buffers, v6-only for the IPv6 socket.
-fn bind_udp(addr: SocketAddr) -> std::io::Result<UdpSocket> {
-    use socket2::{Domain, Protocol, Socket, Type};
-    let s = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
-    if addr.is_ipv6() {
-        s.set_only_v6(true)?;
-    }
-    let _ = s.set_recv_buffer_size(crate::consts::SOCKET_BUFFER_SIZE);
-    let _ = s.set_send_buffer_size(crate::consts::SOCKET_BUFFER_SIZE);
-    s.set_nonblocking(true)?;
-    s.bind(&addr.into())?;
-    #[cfg(windows)]
-    disable_udp_connreset(&s);
-    UdpSocket::from_std(s.into())
-}
-
-/// `SIO_UDP_CONNRESET` off, as LiteNetLib does on Windows, so ICMP port-unreachable
-/// does not surface as recv errors.
-#[cfg(windows)]
-fn disable_udp_connreset(s: &socket2::Socket) {
-    use std::os::windows::io::AsRawSocket;
-    use windows_sys::Win32::Networking::WinSock::{WSAIoctl, SOCKET};
-    const SIO_UDP_CONNRESET: u32 = 0x9800_000C;
-    let off: u32 = 0;
-    let mut returned: u32 = 0;
-    // SAFETY: valid socket handle owned by `s`; in-buffer is a live u32; no out-buffer/overlapped.
-    let rc = unsafe {
-        WSAIoctl(
-            s.as_raw_socket() as SOCKET,
-            SIO_UDP_CONNRESET,
-            &off as *const u32 as *const _,
-            4,
-            std::ptr::null_mut(),
-            0,
-            &mut returned,
-            std::ptr::null_mut(),
-            None,
-        )
-    };
-    if rc != 0 {
-        tracing::debug!("SIO_UDP_CONNRESET failed");
-    }
 }
 
 #[cfg(test)]
@@ -745,17 +816,17 @@ mod tests {
     #[tokio::test]
     async fn no_datagram_ends_the_process() {
         let config = NetConfig { bind_v4: Ipv4Addr::LOCALHOST, bind_v6: None, port: 0, a2s_info: Some(Arc::new(Vec::new)), ..Default::default() };
-        let (mut manager, _handle, mut events) = NetManager::bind(config).unwrap();
+        let (mut manager, mut events) = NetManager::bind(config).unwrap();
         let mut rng = StdRng::seed_from_u64(1);
         let (mut connected, mut received) = (0, 0);
         let mut now = Instant::now();
         for step in 0..200_000_u32 {
             let from = SocketAddr::from(([192, 0, 2, rng.gen_range(1..9)], 1000));
             let packet = hostile_packet(&mut rng, 1 + i64::from(step / 5000), (step / 40) as u16);
-            manager.on_datagram(packet, from);
+            manager.on_datagram(&packet, from, now);
             if step % 20 == 0 {
                 now += Duration::from_millis(15);
-                manager.update(15., now);
+                manager.update(now, step % 40 == 0);
             }
             while let Ok(event) = events.try_recv() {
                 match event {
@@ -766,7 +837,7 @@ mod tests {
                     NetEvent::Connected { peer, .. } => {
                         connected += 1;
                         for method in [DeliveryMethod::ReliableOrdered, DeliveryMethod::Sequenced, DeliveryMethod::ReliableSequenced] {
-                            manager.send_to(peer, rng.gen_range(0..6), method, &[3; 900]);
+                            manager.send_to(peer, rng.gen_range(0..6), method, vec![3; 904]);
                         }
                     }
                     NetEvent::Receive { .. } => received += 1,
@@ -776,5 +847,122 @@ mod tests {
             manager.out.clear();
         }
         assert!(connected > 50 && received > 1000, "{connected} {received}");
+    }
+
+    /// A manager and a client it has accepted, which sends from `CLIENT`.
+    fn connected() -> (NetManager, mpsc::UnboundedReceiver<NetEvent>, PeerId, Instant) {
+        let info = || vec![7; 100];
+        let config = NetConfig { bind_v4: Ipv4Addr::LOCALHOST, bind_v6: None, port: 0, a2s_info: Some(Arc::new(info)), ..Default::default() };
+        let (mut manager, mut events) = NetManager::bind(config).unwrap();
+        let now = Instant::now();
+        manager.on_datagram(&request(5), CLIENT, now);
+        let Ok(NetEvent::ConnectionRequest(request)) = events.try_recv() else { panic!() };
+        let peer = manager.solve(request.id, Solve::Accept).unwrap();
+        assert!(matches!(events.try_recv(), Ok(NetEvent::Connected { .. })));
+        manager.out.clear();
+        (manager, events, peer, now)
+    }
+    const CLIENT: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 1000);
+    fn request(time: i64) -> Vec<u8> {
+        let mut p = pk::new_packet(PacketProperty::ConnectRequest, 16);
+        p[1..5].copy_from_slice(&PROTOCOL_ID.to_le_bytes());
+        p[5..13].copy_from_slice(&time.to_le_bytes());
+        p[17] = 16;
+        p
+    }
+
+    #[test]
+    fn forged_packets_end_no_connection() {
+        let (mut manager, mut events, peer, start) = connected();
+        let gone = [PacketProperty::PeerNotFound as u8, 1];
+        let mut ping = pk::new_packet(PacketProperty::Ping, 0);
+        for i in 1..5 {
+            let now = start + Duration::from_millis(500 * u64::from(i));
+            pk::set_sequence(&mut ping, i);
+            manager.on_datagram(&ping, CLIENT, now);
+            manager.on_datagram(&gone, CLIENT, now);
+            manager.on_datagram(&request(99), CLIENT, now);
+            manager.update(now, true);
+            assert!(events.try_recv().is_err() && manager.connected == 1);
+        }
+        // The client is silent since a while: now it may have started anew.
+        let now = start + Duration::from_millis(3500);
+        manager.update(now, true);
+        manager.on_datagram(&request(99), CLIENT, now);
+        assert!(matches!(events.try_recv(), Ok(NetEvent::Disconnected { peer: p, reason: DisconnectReason::Reconnect, .. }) if p == peer));
+        assert!(matches!(events.try_recv(), Ok(NetEvent::ConnectionRequest(_))));
+    }
+
+    #[test]
+    fn answers_are_no_larger_than_questions() {
+        let (mut manager, _events, _, now) = connected();
+        let mut many = vec![PacketProperty::Merged as u8];
+        for i in 1..200_u16 {
+            many.extend([3, 0, PacketProperty::Ping as u8, i as u8, 0]);
+        }
+        manager.on_datagram(&many, CLIENT, now);
+        manager.update(now, true);
+        let pongs: Vec<_> = manager.out.iter().filter(|(to, p, _)| *to == CLIENT && pk::property(p) == PacketProperty::Pong as u8).collect();
+        assert_eq!((pongs.len(), pk::sequence(&pongs[0].1)), (1, 199));
+        manager.out.clear();
+        for i in 0..5000_u32 {
+            manager.on_datagram(&[PacketProperty::Ack as u8, 0, 0, 0], SocketAddr::from((Ipv4Addr::from(0xC633_6400 + i % 256), i as u16)), now);
+        }
+        assert_eq!(manager.out.len(), MAX_ANSWERS);
+        manager.receive(now);
+        manager.out.clear();
+        // An A2S query gets a small challenge, and the information only with that.
+        let stranger = SocketAddr::from(([198, 51, 100, 7], 27015));
+        let mut query = vec![0xFF, 0xFF, 0xFF, 0xFF, a2s::A2S_INFO_HEADER];
+        query.extend(b"Source Engine Query\0");
+        manager.on_datagram(&query, stranger, now);
+        let challenge = manager.out.pop().unwrap().1;
+        assert!(challenge.len() < query.len());
+        let asked = query.len();
+        query.extend(&challenge[5..9]);
+        manager.on_datagram(&query, stranger, now);
+        assert_eq!(manager.out.pop().unwrap().1, [7; 100]);
+        manager.on_datagram(&query, SocketAddr::from(([198, 51, 100, 8], 27015)), now);
+        query[asked] ^= 1;
+        manager.on_datagram(&query, stranger, now);
+        assert!(manager.out.iter().all(|(_, p, _)| p.len() == challenge.len()) && manager.out.len() == 2);
+    }
+
+    #[test]
+    fn large_messages_that_never_end_are_not_kept() {
+        let (mut manager, mut events, peer, now) = connected();
+        let mut sent = 0_usize;
+        for i in 0..60_000_u16 {
+            let mut p = pk::new_packet(PacketProperty::Channeled, 6 + 1000);
+            pk::set_sequence(&mut p, i % 32768);
+            pk::set_channel_id(&mut p, 2);
+            pk::set_fragment_header(&mut p, 1, i, u16::MAX);
+            pk::mark_fragmented(&mut p);
+            manager.on_datagram(&p, CLIENT, now);
+            sent += p.len();
+            if let Ok(event) = events.try_recv() {
+                assert!(matches!(event, NetEvent::Disconnected { peer: p, .. } if p == peer));
+                break;
+            }
+        }
+        assert!((3_000_000..5_000_000).contains(&sent), "{sent}");
+        // What still comes from it is not even looked at.
+        let mut p = pk::new_packet(PacketProperty::Unreliable, 5);
+        p[1] = 9;
+        manager.on_datagram(&p, CLIENT, now);
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn only_so_many_rejected_peers_stay() {
+        let (mut manager, mut events, _, now) = connected();
+        for i in 0..2000_u16 {
+            manager.on_datagram(&request(5), SocketAddr::from(([198, 51, 100, (i % 250) as u8], 1000 + i)), now);
+            let Ok(NetEvent::ConnectionRequest(request)) = events.try_recv() else { panic!() };
+            manager.out.clear();
+            manager.solve(request.id, Solve::Reject(vec![3; 20]));
+            assert!(pk::property(&manager.out[0].1) == PacketProperty::Disconnect as u8 && manager.out[0].1.ends_with(&[3; 20]));
+        }
+        assert_eq!(manager.by_addr.len(), 1 + MAX_REJECTED);
     }
 }

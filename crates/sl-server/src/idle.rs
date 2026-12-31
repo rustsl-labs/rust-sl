@@ -15,6 +15,8 @@ pub struct IdleMode {
     pause: bool,
     stopwatch: Option<Instant>,
     preauth_stopwatch: Option<Instant>,
+    /// How many hubs there were a frame ago, and none after a break.
+    hubs: usize,
 }
 
 impl IdleMode {
@@ -28,6 +30,7 @@ impl IdleMode {
             pause: true,
             stopwatch: None,
             preauth_stopwatch: None,
+            hubs: 0,
         }
     }
 
@@ -41,6 +44,8 @@ impl IdleMode {
             self.set(false, true);
             self.stopwatch = None;
             self.preauth_stopwatch = None;
+            // Those who go now do so because of the restart.
+            self.hubs = 0;
             if self.enabled {
                 info!("Idle mode is now temporarily blocked.");
             }
@@ -58,6 +63,13 @@ impl IdleMode {
 
     /// `FixedUpdate`. `hubs` = `ReferenceHub.AllHubs.Count` (includes the host hub).
     pub fn fixed_update(&mut self, hubs: usize, server_active: bool) {
+        // `Start`: OnPlayerAdded wakes it up, and OnPlayerRemoved lets it sleep once the last one is gone.
+        let before = std::mem::replace(&mut self.hubs, hubs);
+        if hubs > before {
+            self.set(false, server_active);
+        } else if hubs < before && hubs <= 1 {
+            self.set(true, server_active);
+        }
         let elapsed = |s: Option<Instant>| s.map_or(0, |t| t.elapsed().as_millis() as u64);
         let preauth_ok = self.preauth_stopwatch.is_none() || elapsed(self.preauth_stopwatch) >= self.preauth_time as u64;
         if elapsed(self.stopwatch) >= self.idle_time as u64 && !self.pause && preauth_ok {
@@ -94,5 +106,28 @@ impl IdleMode {
     /// Unity `Time.timeScale` while idle.
     pub fn time_scale(&self) -> f32 {
         if self.active { 0.01 } else { 1.0 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sleeps_when_the_last_one_leaves_and_wakes_for_the_next() {
+        let mut idle = IdleMode::new(true, 5000, 30000, 1);
+        idle.set_pause(false);
+        let there = |idle: &mut IdleMode, hubs| {
+            idle.fixed_update(hubs, true);
+            idle.active
+        };
+        // The host alone, and two players of whom one leaves.
+        assert_eq!([1, 3, 2, 2].map(|n| there(&mut idle, n)), [false; 4]);
+        assert!(there(&mut idle, 1) && there(&mut idle, 1));
+        assert!(!there(&mut idle, 2));
+        // In a restart everybody goes, and comes back.
+        idle.set_pause(true);
+        idle.set_pause(false);
+        assert_eq!([1, 1].map(|n| there(&mut idle, n)), [false; 2]);
     }
 }

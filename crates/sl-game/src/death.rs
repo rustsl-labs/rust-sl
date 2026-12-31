@@ -42,7 +42,7 @@ pub(crate) struct Deaths {
     /// Spawned ragdolls by net id with their RagdollData.
     pub ragdolls: HashMap<u32, RagdollData>,
     /// The simulated parts of the DynamicRagdolls among them.
-    pub(crate) rigs: ragdolls::Rigs,
+    pub(crate) rigs: crate::touched::Touched<ragdolls::Rigs>,
     /// Bound to the net id in on_spawned, before the first observer is added.
     pub pending: Option<RagdollData>,
     /// SpawnProtected durations: NetworkTime when the effect ends.
@@ -145,6 +145,10 @@ impl Behaviour for Ragdoll {
     }
 }
 
+pub(crate) fn prepare() {
+    prefab(0);
+    ragdolls::prepare();
+}
 fn prefab(asset: u32) -> Option<&'static serde_json::Value> {
     static PREFABS: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
     let data = PREFABS

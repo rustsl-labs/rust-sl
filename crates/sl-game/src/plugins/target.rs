@@ -32,7 +32,7 @@ impl World {
             nearest = touch.distance;
             found = Some((self.target_of_collider(touch.collider), normal_of(&self.layout.scene, &ray, &touch)));
         }
-        for (&net, body) in &self.inventory.pickups.bodies {
+        for (&net, body) in self.inventory.pickups.bodies.iter() {
             if self.scp244_model_destroyed(net) {
                 continue;
             }

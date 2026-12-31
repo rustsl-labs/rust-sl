@@ -78,8 +78,13 @@ fn templates() -> &'static HashMap<i8, Template> {
     DATA.get_or_init(|| serde_json::from_str(include_str!("../../../data/roles.json")).unwrap())
 }
 
-/// The loaded template, after VariantsModule.TryGetVariant for the active holiday.
+/// The loaded template, after VariantsModule.TryGetVariant for the active holiday. PlayerRoleLoader leaves out an IHolidayRole outside of its
+/// TargetHolidays.
 pub(crate) fn template(role: RoleTypeId, holiday: Holiday) -> Option<&'static Template> {
+    use RoleTypeId::{AlphaFlamingo, ChaosFlamingo, Flamingo, NtfFlamingo, ZombieFlamingo};
+    if matches!(role, Flamingo | AlphaFlamingo | ZombieFlamingo | NtfFlamingo | ChaosFlamingo) && !matches!(holiday, Holiday::Christmas) {
+        return None;
+    }
     let base = templates().get(&(role as i8))?;
     let key = holiday as u8;
     let variant = base.variants.iter().find(|(k, _)| k.parse() == Ok(key));

@@ -198,6 +198,16 @@ pub(crate) struct Chamber {
     inner: Option<Inner>,
     /// How the sequence animation displaces the waypoint.
     carried: Pose,
+    /// The square of the distance from `pose` up to which it can hold anything.
+    reach: f32,
+}
+impl Prefab {
+    fn reach(&self) -> f32 {
+        // The curve that shrinks the bounds stays below two.
+        let scale = self.stop_scale.unwrap_or([1.; 3]).into_iter().fold(self.length_scale.unwrap_or(1.).abs().max(1.), |a, b| a * b.abs().max(1.));
+        let reach = Vector::from(self.center).norm() + Vector::from(self.half).norm() * scale * 2. + 0.1;
+        reach * reach
+    }
 }
 impl Chamber {
     /// ElevatorAutoReturn sits on the chambers of SCP-914 and the cargo lift.
@@ -306,6 +316,9 @@ impl Chamber {
     }
     pub(super) fn relative(&self, pos: Vec3, yaw: f32) -> Option<SpawnPoint> {
         let p = Point::from(pos);
+        if (self.pose.translation.vector - p.coords).norm_squared() > self.reach {
+            return None;
+        }
         let local = self.pose.inverse_transform_point(&p) - Point::from(self.prefab.center);
         let half = self.extents();
         if (0..3).any(|i| local[i].abs() > half[i]) {
@@ -362,28 +375,21 @@ impl Chamber {
         }
         Pose::from_parts(start.lerp(&end, distance).into(), a.nlerp(&b, turn))
     }
-    fn accepts(&self, target: u32, panel: u8, player: Point<f32>) -> bool {
-        if self.prefab.arrival_level.is_some()
-            || self.elapsed.is_some()
-            || self.queued.is_some()
-            || self.stops.len() < 2
-            || self.stops[self.to].locks != 0
-        {
-            return false;
-        }
-        let near = |id: u8, p: Point<f32>| {
-            id == panel && (p - player).norm_squared() <= (2.42f32 * 1.4).powi(2)
+    /// IsReadyForUserInput. The lifts of small waves never are.
+    fn ready(&self) -> bool {
+        self.prefab.arrival_level.is_none() && self.elapsed.is_none() && self.queued.is_none()
+    }
+    /// The panel a request means, the closest one with its number, and the locks of the door it belongs to if it is not inside.
+    fn panel(&self, target: u32, panel: u8, player: Point<f32>) -> Option<(Point<f32>, Option<u16>)> {
+        let closest = |places: &mut dyn Iterator<Item = Point<f32>>| {
+            places.min_by(|a, b| (a - player).norm_squared().total_cmp(&(b - player).norm_squared()))
         };
         if target == self.net {
-            return self
-                .prefab
-                .panels
-                .iter()
-                .any(|&(id, _, p)| near(id, self.pose * Point::from(p)));
+            let panels = self.prefab.panels.iter().filter(|p| p.0 == panel);
+            return closest(&mut panels.map(|&(_, _, p)| self.pose * Point::from(p))).map(|p| (p, None));
         }
-        self.stops
-            .iter()
-            .any(|s| s.net == target && s.locks == 0 && s.panels.iter().any(|&(id, p)| near(id, p)))
+        let stop = self.stops.iter().find(|s| s.net == target)?;
+        closest(&mut stop.panels.iter().filter(|p| p.0 == panel).map(|p| p.1)).map(|p| (p, Some(stop.locks)))
     }
 }
 
@@ -474,6 +480,10 @@ impl Layout {
             Some(toy) => heading(toy.pose.rotation.inverse() * upright(yaw)),
             None => yaw - self.anchor_yaw(id),
         }
+    }
+    /// Some `waypoint_delta` is not nothing.
+    pub(crate) fn any_waypoint_moved(&self) -> bool {
+        self.elevators.iter().any(|e| e.delta.is_some())
     }
     /// The motion of a movable waypoint in the last frame.
     pub(crate) fn waypoint_delta(&self, id: u8) -> Option<Pose> {
@@ -620,6 +630,7 @@ impl World {
                 delta: None,
                 inner,
                 carried: Pose::identity(),
+                reach: p.reach(),
             };
             chamber.set_inner(true);
             self.layout.elevators.push(chamber);
@@ -756,24 +767,23 @@ impl World {
         }
     }
 
+    /// ElevatorDoor.ServerInteract and ElevatorChamber.ServerInteract.
     pub(crate) fn interact_elevator(&mut self, srv: &mut Server, player: u32, target: u32, panel: u8) {
-        if !self.movement.active(player) {
+        let Some(at) = srv.identity(player).map(|id| Point::from(id.position)) else {
+            return;
+        };
+        let lifts = self.layout.elevators.iter().enumerate();
+        let Some((index, (point, outside))) = lifts.filter(|(_, c)| c.stops.len() >= 2).find_map(|(i, c)| Some((i, c.panel(target, panel, at)?))) else {
+            return;
+        };
+        if !self.verify_facility_interaction(srv, player, point.into()) {
             return;
         }
-        let Some(id) = srv.identity(player) else {
-            return;
-        };
-        let Some(index) = self
-            .layout
-            .elevators
-            .iter()
-            .position(|c| c.accepts(target, panel, id.position.into()))
-        else {
-            return;
-        };
         let c = &self.layout.elevators[index];
+        if !c.ready() || c.stops[c.to].locks != 0 || outside.is_some_and(|locks| locks != 0) {
+            return;
+        }
         let destination = (c.to + 1) % c.stops.len();
-        self.set_movement_effect(player, crate::MovementEffect::Invisible, 0);
         let (by, elevator) = (Player(player), Elevator(index as u32));
         if allowed!(self, srv, PlayerInteractingElevator { player: by, elevator }) {
             self.move_chamber(index, destination);
@@ -848,12 +858,13 @@ impl World {
         (c.to, c.phase) = (0, Phase::Arriving);
     }
     pub(crate) fn update_elevators(&mut self, srv: &mut Server, dt: f32) {
-        let anchors: Vec<Pose> = self.layout.elevators.iter().map(Chamber::anchor).collect();
+        // One that waits does not move in this frame.
+        let anchors: Vec<_> = self.layout.elevators.iter().map(|c| c.elapsed.map(|_| c.anchor())).collect();
         self.move_elevators(srv, dt);
         self.animate_elevators(dt);
         for (c, before) in self.layout.elevators.iter_mut().zip(anchors) {
             // ElevatorWaypoint.OnMoved.
-            if c.delta.is_some() {
+            if let (Some(_), Some(before)) = (c.delta, before) {
                 c.delta = Some(c.anchor() * before.inverse());
             }
         }

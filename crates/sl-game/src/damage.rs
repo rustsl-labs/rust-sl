@@ -1146,6 +1146,8 @@ impl World {
             .and_then(|r| crate::templates::template(r.role, self.holiday))
             .and_then(|t| t.hume.as_ref())
             .map(|h| h.cooldown);
+        // The only IHumeRegenModifier.
+        let cooldown = cooldown.filter(|_| self.effect(id, crate::inventory::effects::index::ANOMALOUS_REGENERATION) == 0);
         self.scp1509_damaged(id, now);
         let stats = self.stats_mut(id);
         stats.hurt_timestamp = now;

@@ -43,7 +43,7 @@ impl World {
 
     fn disarmed_list(&self) -> NetworkWriter {
         let mut w = NetworkWriter::new();
-        w.write_u16(message_id(LIST));
+        w.write_u16(const { message_id(LIST) });
         w.write_u8(self.disarmed.entries.len() as u8);
         for &(player, by) in &self.disarmed.entries {
             w.write_u32(player);

@@ -25,6 +25,7 @@ mod auth;
 mod blockers;
 pub use auth::{Moderation, NewPlayer};
 mod cassie;
+mod chance;
 mod pocket;
 mod hazards;
 mod hints;
@@ -49,7 +50,16 @@ mod outlines;
 mod server_logs;
 mod server_name;
 pub use server_logs::LogOutput;
-pub use layout::{geometry::prepare_physics, Holiday};
+pub use layout::Holiday;
+/// Reads and cooks what would otherwise hold up the frame in which somebody first needs it. Takes half a second.
+pub fn prepare() {
+    movement::prepare();
+    inventory::prepare();
+    layout::rigs::prepare();
+    death::prepare();
+    toys::prepare();
+    layout::geometry::prepare();
+}
 /// TimeManager.Maximum Allowed Timestep in globalgamemanagers: the longest Time.deltaTime.
 pub const MAX_FRAME_TIME: f32 = 1. / 3.;
 mod permissions;
@@ -58,6 +68,8 @@ pub use query::{QueryOutput, QueryRights};
 pub mod roles;
 mod round;
 pub use round::{LeadingTeam, NextRoundAction, RoundEvent, RoundRestartMessage, RoundRestartType, SumInfo};
+mod sleepers;
+mod touched;
 mod unity_random;
 mod wire;
 pub use wire::VERSION;
@@ -77,6 +89,8 @@ mod state;
 mod subroutines;
 #[cfg(test)]
 mod hostile;
+#[cfg(test)]
+mod golden;
 #[cfg(test)]
 mod load;
 #[cfg(test)]

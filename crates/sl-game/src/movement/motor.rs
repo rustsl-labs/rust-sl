@@ -319,7 +319,7 @@ impl Motor {
             let top = 2. * half - standing / 2. - 0.05;
             let center = Vector::from(pos) + Vector::y() * (top - height / 2.);
             let scratch = &mut self.scratch;
-            let mut free = |way| scratch.sweep(&layout.scene, &body, center, way, 0.).is_none();
+            let mut free = |way| !scratch.blocked(&layout.scene, &body, center, way);
             let way = |p: [f32; 3]| Vector::from(p) - Vector::from(pos);
             // Neither up the side of a flight of stairs, nor down to another floor. In a jump it
             // would fall onto what it looks over, so it keeps to the way of the client.
@@ -363,7 +363,7 @@ impl Motor {
         let (half, radius) = self.body();
         let core = Capsule::new_y(half - radius, 0.7 * radius);
         let center = Vector::from(pos) - Vector::y() * (self.controller()[0] * 0.5 - half);
-        self.scratch.sweep(&layout.scene, &core, center, way, 0.).is_none().then_some(aim)
+        (!self.scratch.blocked(&layout.scene, &core, center, way)).then_some(aim)
     }
     /// The motor jumps where the client did instead of short of it.
     fn release_jumps(&mut self, layout: &Layout, pos: [f32; 3], target: [f32; 3]) {

@@ -53,6 +53,11 @@ impl Input {
     }
 }
 
+/// Loads what the bodies of players need.
+pub(crate) fn prepare() {
+    animator::prepare();
+    hitboxes::prepare();
+}
 mod motor;
 mod animator;
 pub(crate) mod bodies;
@@ -82,6 +87,8 @@ mod providers;
 mod subcontrollers;
 #[cfg(test)]
 pub(crate) mod replay;
+#[cfg(test)]
+mod record;
 pub use providers::MovementEffect;
 pub(crate) use scp173::SOUND_HIT as SCP173_SOUND_HIT;
 pub(crate) use scp939::{write_hub, Cloud};
@@ -179,28 +186,46 @@ struct Sample {
     relative: [i16; 3],
     look: [u16; 2],
 }
+/// Room for the longest `Sample::encode`: an id of eight bytes, the flags, seven bytes of position and four of rotation. All of it
+/// is copied, whatever its length, because that takes less than to go by the length.
+const ENCODED: usize = 24;
+impl Subject {
+    /// The id, and what is new since `prev`. Returns the length.
+    fn write(&self, out: &mut [u8], prev: Sample) -> usize {
+        let (bytes, length) = self.sample.encode(self.player_id, prev, self.state, self.grounded);
+        out[..ENCODED].copy_from_slice(&bytes);
+        length
+    }
+}
 impl Sample {
-    fn write(self, w: &mut NetworkWriter, prev: Self, state: u8, grounded: bool) {
-        let changed = self.waypoint != prev.waypoint || self.relative != prev.relative;
-        let rotated = self.look != prev.look;
-        let flags = state
-            | if changed { POSITION } else { 0 }
+    fn encode(self, (id, mut length): ([u8; 8], usize), prev: Self, state: u8, grounded: bool) -> ([u8; ENCODED], usize) {
+        let Self { waypoint, relative, look } = self;
+        let moved = waypoint != prev.waypoint || relative != prev.relative;
+        let rotated = look != prev.look;
+        let mut bytes = [0; ENCODED];
+        bytes[..8].copy_from_slice(&id);
+        bytes[length] = state
+            | if moved { POSITION } else { 0 }
             | if rotated { LOOK } else { 0 }
             | if grounded { CUSTOM } else { 0 };
-        w.write_u8(flags);
-        if changed {
-            w.write_u8(self.waypoint);
-            if self.waypoint != 0 {
-                for axis in self.relative {
-                    w.write_i16(axis);
-                }
-            }
+        length += 1;
+        if moved {
+            let [x, y, z] = relative.map(|axis| u64::from(axis as u16));
+            let position = u64::from(waypoint) | x << 8 | y << 24 | z << 40;
+            bytes[length..length + 8].copy_from_slice(&position.to_le_bytes());
+            length += if waypoint == 0 { 1 } else { 7 };
         }
         if rotated {
-            for axis in self.look {
-                w.write_u16(axis);
-            }
+            let [across, up] = look.map(u32::from);
+            bytes[length..length + 4].copy_from_slice(&(across | up << 16).to_le_bytes());
+            length += 4;
         }
+        (bytes, length)
+    }
+    #[cfg(test)]
+    fn write(self, w: &mut NetworkWriter, id: ([u8; 8], usize), prev: Self, state: u8, grounded: bool) {
+        let (bytes, length) = self.encode(id, prev, state, grounded);
+        w.write_bytes(&bytes[..length]);
     }
 }
 /// What visibility depends on in the receiver, whoever it looks at.
@@ -214,7 +239,16 @@ struct Viewer {
 /// What the position stream needs of a player, whoever receives it.
 struct Subject {
     id: u32,
-    player_id: i32,
+    /// In `Views`.
+    slot: usize,
+    /// Only the distance decides who sees it, unless the viewer is special.
+    plain: bool,
+    scp: bool,
+    /// The RecyclablePlayerId on the wire and its length.
+    player_id: ([u8; 8], usize),
+    /// The state of the motor and whether it stands on something.
+    state: u8,
+    grounded: bool,
     role: PlayerRoleManager,
     position: [f32; 3],
     /// Speaks on the radio.
@@ -225,12 +259,155 @@ struct Subject {
     sample: Sample,
 }
 
+/// The number of a role in lists that vector instructions go through.
+fn number(role: Role) -> u8 {
+    role as i8 as u8
+}
+/// No role has this number.
+const UNKNOWN: u8 = 254;
+/// What one player last got to know of the other ones, by their slots. A frame looks at the first two of every pair, so they
+/// stand close together.
 #[derive(Default)]
-struct Observer {
-    sent: HashMap<u32, Sample>,
-    roles: HashMap<u32, Role>,
-    links: HashMap<u32, VisibilityLinks>,
-    seen: HashMap<u32, f32>,
+struct Seen {
+    /// Their numbers, or `UNKNOWN`.
+    roles: Vec<u8>,
+    /// Whether the player is in `sent`.
+    shown: Vec<bool>,
+    sent: Vec<Sample>,
+    /// When an SCP-939 last heard them.
+    heard: Vec<Option<f32>>,
+    links: Vec<Option<Box<VisibilityLinks>>>,
+    /// Whether there are any `links`.
+    linked: bool,
+}
+impl Seen {
+    fn resize(&mut self, count: usize) {
+        self.roles.resize(count, UNKNOWN);
+        self.shown.resize(count, false);
+        self.sent.resize(count, Sample::default());
+        self.heard.resize(count, None);
+        self.links.resize_with(count, || None);
+    }
+    fn forget(&mut self, slot: usize) {
+        self.roles[slot] = UNKNOWN;
+        self.shown[slot] = false;
+        self.heard[slot] = None;
+        self.links[slot] = None;
+    }
+}
+/// Every player's `Seen`. The players have a slot each, because there are a lot of pairs.
+#[derive(Default)]
+struct Views {
+    slots: HashMap<u32, usize>,
+    free: Vec<usize>,
+    rows: Vec<Seen>,
+}
+impl Views {
+    fn slot(&mut self, id: u32) -> usize {
+        if let Some(&slot) = self.slots.get(&id) {
+            return slot;
+        }
+        let slot = self.free.pop().unwrap_or_else(|| {
+            self.rows.push(Seen::default());
+            let count = self.rows.len();
+            self.rows.iter_mut().for_each(|row| row.resize(count));
+            count - 1
+        });
+        self.slots.insert(id, slot);
+        slot
+    }
+    fn links(&mut self, receiver: u32, id: u32) -> &mut VisibilityLinks {
+        let (row, slot) = (self.slot(receiver), self.slot(id));
+        let row = &mut self.rows[row];
+        row.linked = true;
+        row.links[slot].get_or_insert_with(Default::default)
+    }
+    /// Nobody knows anything of a player anymore.
+    fn forget(&mut self, id: u32) {
+        if let Some(&slot) = self.slots.get(&id) {
+            self.rows.iter_mut().for_each(|row| row.forget(slot));
+        }
+    }
+    fn remove(&mut self, id: u32) {
+        self.forget(id);
+        if let Some(slot) = self.slots.remove(&id) {
+            self.clear_row(slot);
+            self.free.push(slot);
+        }
+    }
+    fn clear_row(&mut self, row: usize) {
+        let count = self.rows.len();
+        self.rows[row] = Seen::default();
+        self.rows[row].resize(count);
+    }
+    #[cfg(test)]
+    fn clear(&mut self) {
+        (0..self.rows.len()).for_each(|row| self.clear_row(row));
+    }
+    #[cfg(test)]
+    fn known(&mut self, receiver: u32, id: u32) -> (Option<Role>, bool) {
+        let (row, slot) = (self.slot(receiver), self.slot(id));
+        (Role::from_i8(self.rows[row].roles[slot] as i8), self.rows[row].shown[slot])
+    }
+}
+/// Where the subjects are and what else decides whether a viewer has to be told of them. By their slots, so that what a viewer knows
+/// lines up with it, and one list for everything, for the sake of vector instructions.
+#[derive(Default)]
+struct Crowd {
+    /// The slots of the subjects in their order.
+    slots: Vec<u32>,
+    at: [Vec<f32>; 3],
+    /// Whoever is not `plain`.
+    special: Vec<bool>,
+    scp: Vec<bool>,
+    /// The number of the role that a player gets to know, without and with access to gameplay data.
+    looks: [Vec<u8>; 2],
+    /// The squares of the distance and of the difference in height.
+    distance: Vec<f32>,
+    height: Vec<f32>,
+    /// Whether there is anything to do about a subject.
+    news: Vec<bool>,
+}
+impl Crowd {
+    /// `count` is the number of slots.
+    fn gather(&mut self, subjects: &[Subject], count: usize) {
+        self.slots.clear();
+        self.slots.extend(subjects.iter().map(|s| s.slot as u32));
+        self.at.iter_mut().chain([&mut self.distance, &mut self.height]).for_each(|v| v.resize(count, 0.));
+        [&mut self.special, &mut self.scp, &mut self.news].into_iter().for_each(|v| v.resize(count, false));
+        self.looks.iter_mut().for_each(|v| v.resize(count, UNKNOWN));
+        for subject in subjects {
+            let slot = subject.slot;
+            for (values, at) in self.at.iter_mut().zip(subject.position) {
+                values[slot] = at;
+            }
+            self.special[slot] = !subject.plain;
+            self.scp[slot] = subject.scp;
+            for (gameplay, looks) in self.looks.iter_mut().enumerate() {
+                looks[slot] = number(subject.role.visible_role(false, gameplay != 0));
+            }
+        }
+    }
+    /// How far everybody is from a viewer, and who is or was in sight or looks different from what the viewer `knows`. To say
+    /// so of somebody special takes more than that.
+    fn look_over(&mut self, viewer: &Viewer, anywhere: bool, hides: bool, range: f32, knows: &Seen) {
+        let count = self.news.len();
+        let [x, y, z] = self.at.each_ref().map(|v| &v[..count]);
+        let (distance, height) = (&mut self.distance[..count], &mut self.height[..count]);
+        for i in 0..count {
+            height[i] = (y[i] - viewer.origin[1]) * (y[i] - viewer.origin[1]);
+            distance[i] = (x[i] - viewer.origin[0]) * (x[i] - viewer.origin[0]) + height[i] + (z[i] - viewer.origin[2]) * (z[i] - viewer.origin[2]);
+        }
+        let (special, scp, looks) = (&self.special[..count], &self.scp[..count], &self.looks[usize::from(viewer.gameplay)][..count]);
+        let (roles, shown) = (&knows.roles[..count], &knows.shown[..count]);
+        let news = &mut self.news[..count];
+        for i in 0..count {
+            let near = anywhere | visibility::near(distance[i], height[i], viewer.surface, visibility::NORMAL, visibility::SURFACE);
+            let hidden = !near & hides & !scp[i] & (distance[i] > range * range);
+            let looks = if hidden { number(Role::Spectator) } else { looks[i] };
+            news[i] = near | special[i] | shown[i] | (looks != roles[i]);
+        }
+    }
 }
 
 /// Receiver, target, controller result. Changes only the position stream.
@@ -246,7 +423,7 @@ pub(crate) struct Distributor {
     doctors: HashMap<u32, scp049::Doctor>,
     statues: HashMap<u32, scp173::Statue>,
     dogs: HashMap<u32, scp939::Dog>,
-    bodies: HashMap<u32, bodies::Body>,
+    bodies: HashMap<u32, Box<bodies::Body>>,
     /// One-shot animations since the last tick.
     cues: std::sync::Mutex<Vec<bodies::Cue>>,
     strides: HashMap<u32, ripples::Stride>,
@@ -261,19 +438,21 @@ pub(crate) struct Distributor {
     dead_zombies: HashSet<u32>,
     pub(crate) permitted: HashSet<u32>,
     motors: HashMap<u32, Motor>,
-    observers: HashMap<u32, Observer>,
+    views: Views,
     elapsed: f32,
     ids: Vec<u32>,
     subjects: Vec<Subject>,
+    crowd: Crowd,
     pub(crate) watchers: Vec<sl_core::ConnId>,
     pub(crate) stat: NetworkWriter,
     pub(crate) stamina: sl_mirror::batching::MessageGroup,
     visibility_event: Option<VisibilityEvent>,
     role_override: Option<RoleOverride>,
     spoofed: NetworkWriter,
-    body: NetworkWriter,
+    body: Vec<u8>,
     packet: NetworkWriter,
     role_writer: NetworkWriter,
+    short: std::cell::RefCell<NetworkWriter>,
     last_human: bool,
 }
 impl Distributor {
@@ -302,13 +481,7 @@ impl Distributor {
         for motor in self.motors.values_mut() {
             motor.rage.remove_target(id);
         }
-        self.observers.remove(&id);
-        for receiver in self.observers.values_mut() {
-            receiver.sent.remove(&id);
-            receiver.roles.remove(&id);
-            receiver.links.remove(&id);
-            receiver.seen.remove(&id);
-        }
+        self.views.remove(id);
     }
 }
 fn rotation(yaw: f32) -> [f32; 4] {
@@ -331,6 +504,10 @@ impl World {
     #[cfg(test)]
     pub(crate) fn set_motor_velocity(&mut self, id: u32, velocity: [f32; 3]) {
         self.movement.motors.get_mut(&id).unwrap().velocity = velocity;
+    }
+    #[cfg(test)]
+    pub(crate) fn set_motor_state(&mut self, id: u32, state: u8) {
+        self.movement.motors.get_mut(&id).unwrap().state = state;
     }
     /// FpcMotor.CurrentMovementState (PlayerMovementState).
     pub(crate) fn motor_state(&self, id: u32) -> Option<u8> {
@@ -469,12 +646,7 @@ impl World {
         if self.movement.motors.remove(&id).is_some() {
             self.set_noclip(id, false);
         }
-        for receiver in self.movement.observers.values_mut() {
-            receiver.sent.remove(&id);
-            receiver.roles.remove(&id);
-            receiver.links.remove(&id);
-            receiver.seen.remove(&id);
-        }
+        self.movement.views.forget(id);
         let Some(settings) = crate::layout::settings(role.role) else {
             return;
         };
@@ -675,9 +847,10 @@ impl World {
             for &id in &ids {
                 self.tick_footsteps(srv, id, dt);
             }
+            let enemies = self.surface_enemies(srv, &ids);
             for &id in &ids {
-                if self.movement.dogs.contains_key(&id) {
-                    self.tick_surface_ripples(srv, id, &ids);
+                if self.movement.dogs.contains_key(&id) && !enemies.is_empty() {
+                    self.tick_surface_ripples(srv, id, &enemies);
                 }
             }
         }
@@ -712,7 +885,11 @@ impl World {
         self.movement.elapsed -= interval;
         let mut subjects = std::mem::take(&mut self.movement.subjects);
         subjects.clear();
-        subjects.extend(ids.iter().filter_map(|&id| self.subject(srv, id)));
+        for &id in &ids {
+            let slot = self.movement.views.slot(id);
+            subjects.extend(self.subject(srv, id, slot));
+        }
+        self.movement.crowd.gather(&subjects, self.movement.views.rows.len());
         for &id in &ids {
             let Some(receiver) = self.sessions.get(&id).filter(|s| s.user.is_some() && !s.dummy) else {
                 continue;
@@ -733,17 +910,14 @@ impl World {
         self.movement.role_override = event;
     }
     pub(crate) fn cache_role(&mut self, receiver: u32, id: u32, role: Role) -> bool {
-        self.movement
-            .observers
-            .entry(receiver)
-            .or_default()
-            .roles
-            .insert(id, role)
-            != Some(role)
+        let views = &mut self.movement.views;
+        let (row, slot) = (views.slot(receiver), views.slot(id));
+        std::mem::replace(&mut views.rows[row].roles[slot], number(role)) != number(role)
     }
     /// ValidateVisibility without changing the receiver's cached disclosure.
     pub(crate) fn validate_visibility(&mut self, srv: &Server, receiver: u32, id: u32) -> (bool, bool) {
-        match self.subject(srv, id).filter(|_| receiver != id) {
+        let slot = self.movement.views.slot(id);
+        match self.subject(srv, id, slot).filter(|_| receiver != id) {
             Some(subject) => self.validate(srv, receiver, &self.viewer(srv, receiver), &subject),
             None => (true, false),
         }
@@ -762,18 +936,35 @@ impl World {
         self.sessions[&id].permissions & 0x800 != 0
     }
     /// None unless the player has a first person role.
-    fn subject(&self, srv: &Server, id: u32) -> Option<Subject> {
+    fn subject(&self, srv: &Server, id: u32, slot: usize) -> Option<Subject> {
         let motor = self.movement.motors.get(&id)?;
         let role = *self.current_role(id).unwrap();
         let now = srv.local_time();
         let voice = self.sessions.get(&id).map(|s| &s.voice);
+        let radio = voice.is_some_and(|v| v.speaking(now, 2));
+        let global_voice = voice.is_some_and(|v| v.broadcasting(now));
+        let hidden = role.role == Role::Scp106 && motor.modifiers.sinkhole_hidden;
+        let mut w = std::mem::take(&mut *self.movement.short.borrow_mut());
+        w.reset();
+        PlayerId(self.get::<ReferenceHub>(id, 16).unwrap().id.0).write_to(&mut w).unwrap();
+        let mut player_id = ([0; 8], w.position().min(8));
+        player_id.0[..player_id.1].copy_from_slice(&w.as_slice()[..player_id.1]);
+        *self.movement.short.borrow_mut() = w;
         Some(Subject {
             id,
-            player_id: self.get::<ReferenceHub>(id, 16).unwrap().id.0,
+            slot,
+            plain: !(radio || global_voice || hidden || motor.modifiers.invisible)
+                && role.role != Role::Scp096
+                && !visibility::flamingo(role.role)
+                && !self.has_outlines(id),
+            scp: scp(role.role),
+            player_id,
+            state: motor.state,
+            grounded: motor.grounded && !motor.noclip,
             role,
             position: srv.identity(id).unwrap().position,
-            radio: voice.is_some_and(|v| v.speaking(now, 2)),
-            global_voice: voice.is_some_and(|v| v.broadcasting(now)),
+            radio,
+            global_voice,
             sending: voice.is_some_and(|v| v.sending(now)),
             sample: Sample {
                 waypoint: role.point.waypoint,
@@ -783,7 +974,7 @@ impl World {
         })
     }
     fn validate(&mut self, srv: &Server, receiver: u32, viewer: &Viewer, subject: &Subject) -> (bool, bool) {
-        let &Subject { id, role: PlayerRoleManager { role, .. }, position: pos, .. } = subject;
+        let &Subject { id, slot, role: PlayerRoleManager { role, .. }, position: pos, .. } = subject;
         let origin = viewer.origin;
         let distance = pos
             .into_iter()
@@ -814,8 +1005,9 @@ impl World {
             0.
         };
         let outlined = self.sees_outline(receiver, id);
-        let observer = self.movement.observers.entry(receiver).or_default();
-        let mut links = observer.links.get(&id).copied().unwrap_or_default();
+        let row = self.movement.views.slot(receiver);
+        let seen = &mut self.movement.views.rows[row];
+        let mut links = seen.links[slot].as_deref().copied().unwrap_or_default();
         links.radio |= radio;
         links.global_voice |= subject.global_voice;
         links.landline |= landline;
@@ -826,7 +1018,7 @@ impl World {
         if viewer.role == Role::Scp939 {
             links.sound_range = sound_range;
         }
-        let validated = query.visible(viewer_motor, viewer.stamina, motor, links, id, &mut observer.seen);
+        let validated = query.visible(viewer_motor, viewer.stamina, motor, links, &mut seen.heard[slot]);
         (validated, query.hide_role(validated, links))
     }
     /// The role `receiver` gets to know of a player and whether it is news.
@@ -877,7 +1069,7 @@ impl World {
             .flatten();
         let w = &mut self.movement.role_writer;
         w.reset();
-        w.write_u16(message_id("PlayerRoles.RoleSyncInfo"));
+        w.write_u16(const { message_id("PlayerRoles.RoleSyncInfo") });
         w.write_u32(id);
         w.write_i8(resolved as i8);
         match screen {
@@ -887,6 +1079,8 @@ impl World {
                 w.write_bytes(self.movement.spoofed.as_slice());
                 w.write_bytes(&screen);
             }
+            // Somebody hidden looks like somebody dead.
+            None if id != receiver && matches!(resolved, Role::Spectator | Role::Overwatch) => w.write_bytes(self.movement.spoofed.as_slice()),
             None => role.write_spawn_data(w, id == receiver, self.movement.spoofed.as_slice()),
         }
         srv.send_bytes(conn, w.as_slice(), RELIABLE);
@@ -927,35 +1121,78 @@ impl World {
         receiver: u32,
         ids: &[u32],
     ) -> NetworkWriter {
-        let subjects: Vec<_> = ids.iter().filter_map(|&id| self.subject(srv, id)).collect();
+        let mut subjects = Vec::new();
+        for &id in ids {
+            let slot = self.movement.views.slot(id);
+            subjects.extend(self.subject(srv, id, slot));
+        }
+        self.movement.crowd.gather(&subjects, self.movement.views.rows.len());
         self.positions(srv, receiver, &subjects, ids.len())
     }
     /// FpcServerPositionDistributor.WriteAll among `hubs` players.
     fn positions(&mut self, srv: &mut Server, receiver: u32, subjects: &[Subject], hubs: usize) -> NetworkWriter {
         let viewer = self.viewer(srv, receiver);
+        let row = self.movement.views.slot(receiver);
         let mut count = 0;
         let mut body = std::mem::take(&mut self.movement.body);
-        body.reset();
-        for subject in subjects {
+        let mut end = 0;
+        if body.len() < subjects.len() * ENCODED {
+            body.resize(subjects.len() * ENCODED, 0);
+        }
+        let motor = self.movement.motors.get(&receiver);
+        let anywhere = motor.is_none();
+        // Whoever is not special sees whoever is not special by the distance alone: `Query::visible` and `hide_role`.
+        let plain = !matches!(viewer.role, Role::Scp939 | Role::Scp096 | Role::Scp0492)
+            && !visibility::flamingo(viewer.role)
+            && motor.is_none_or(|m| !m.modifiers.scp1344)
+            && self.landlines.idle()
+            && !self.movement.views.rows[row].linked
+            && self.movement.visibility_event.is_none()
+            && self.movement.role_override.is_none();
+        let range = if scp(viewer.role) { visibility::HIDE_FROM_SCP } else { visibility::HIDE_FROM_HUMAN };
+        let hides = !viewer.gameplay && viewer.role != Role::Spectator;
+        let mut crowd = std::mem::take(&mut self.movement.crowd);
+        let known = &self.movement.views.rows[row];
+        crowd.look_over(&viewer, anywhere, hides, range, known);
+        for (subject, &slot) in subjects.iter().zip(&crowd.slots) {
+            let slot = slot as usize;
+            if plain && !crowd.news[slot] {
+                continue;
+            }
             let id = subject.id;
             if id == receiver || Some(id) == self.host {
                 continue;
             }
-            let (validated, hidden) = self.validate(srv, receiver, &viewer, subject);
-            let visible = self.movement.visibility_event.map_or(validated, |f| f(receiver, id, validated));
-            let role = subject.role;
-            let (resolved, role_changed) = self.resolve_role(receiver, id, &role, viewer.gameplay, hidden);
-            let observer = self.movement.observers.get_mut(&receiver).unwrap();
+            let role = &subject.role;
+            let (visible, resolved, changed) = if plain && subject.plain {
+                let (distance, height) = (crowd.distance[slot], crowd.height[slot]);
+                let visible = anywhere || visibility::near(distance, height, viewer.surface, visibility::NORMAL, visibility::SURFACE);
+                let hidden = !visible && hides && !subject.scp && distance > range * range;
+                let resolved = if hidden { Role::Spectator } else { role.visible_role(false, viewer.gameplay) };
+                let known = &mut self.movement.views.rows[row].roles[slot];
+                let changed = *known != number(resolved);
+                if changed {
+                    *known = number(resolved);
+                    self.movement.spoofed.reset();
+                }
+                (visible, resolved, changed)
+            } else {
+                let (validated, hidden) = self.validate(srv, receiver, &viewer, subject);
+                let visible = self.movement.visibility_event.map_or(validated, |f| f(receiver, id, validated));
+                let (resolved, changed) = self.resolve_role(receiver, id, role, viewer.gameplay, hidden);
+                (visible, resolved, changed)
+            };
+            let seen = &mut self.movement.views.rows[row];
+            let shown = &mut seen.shown[slot];
             if visible {
                 count += 1;
-                PlayerId(subject.player_id).write_to(&mut body).unwrap();
-                let prev = observer.sent.insert(id, subject.sample).unwrap_or_default();
-                let motor = &self.movement.motors[&id];
-                subject.sample.write(&mut body, prev, motor.state, motor.grounded && !motor.noclip);
-            } else {
-                observer.sent.remove(&id);
+                let prev = std::mem::replace(&mut seen.sent[slot], subject.sample);
+                end += subject.write(&mut body[end..], if *shown { prev } else { Sample::default() });
+                *shown = true;
+            } else if *shown {
+                *shown = false;
             }
-            if role_changed {
+            if changed {
                 let wire_role = if resolved == Role::Spectator
                     && hubs >= 6
                     && crate::unity_random::stream().int(0, 500) >= 250
@@ -970,11 +1207,12 @@ impl World {
                 }
             }
         }
+        self.movement.crowd = crowd;
         let mut w = std::mem::take(&mut self.movement.packet);
         w.reset();
-        w.write_u16(message_id(POSITIONS));
+        w.write_u16(const { message_id(POSITIONS) });
         w.write_u16(count);
-        w.write_bytes(body.as_slice());
+        w.write_bytes(&body[..end]);
         self.movement.body = body;
         w
     }
@@ -1341,7 +1579,7 @@ pub(crate) mod tests {
             &w.position_message(&mut srv, b, &ids).as_slice()[2..],
             &[0, 0]
         );
-        assert_eq!(w.movement.observers[&b].roles[&a], Role::Spectator);
+        assert_eq!(w.movement.views.known(b, a).0, Some(Role::Spectator));
         let _ = outgoing(&mut srv, 2, "PlayerRoles.RoleSyncInfo");
         w.set_visibility_event(Some(|_, _, _| true));
         assert_eq!(w.position_message(&mut srv, b, &ids).as_slice()[2], 1);
@@ -1371,7 +1609,7 @@ pub(crate) mod tests {
         );
         srv.destroy(a, &mut w);
         assert!(!w.movement.motors.contains_key(&a));
-        assert!(!w.movement.observers[&b].sent.contains_key(&a));
+        assert!(!w.movement.views.known(b, a).1);
         net.stop();
     }
 }

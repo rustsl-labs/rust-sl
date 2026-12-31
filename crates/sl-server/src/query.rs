@@ -32,6 +32,11 @@ const HANDSHAKE_TO_SERVER: usize = 35;
 /// QueryMessage.HeaderSize.
 const HEADER: usize = 13;
 const WRITE_TIMEOUT: Duration = Duration::from_millis(150);
+/// How many connections without the password one address may open before the server ignores it for a while.
+const STRIKES: u32 = 20;
+const STRIKE_TIME: Duration = Duration::from_secs(60);
+/// How many commands of one client the server takes in a second. More have to wait.
+const COMMANDS_PER_SECOND: u32 = 100;
 
 /// QueryHandshake.ClientFlags.
 mod flag {
@@ -87,11 +92,52 @@ impl From<&GameConfig> for Limits {
     }
 }
 
+/// The way to a connection. It ends when this is gone.
+struct Client {
+    tx: mpsc::UnboundedSender<QueryOutput>,
+    /// Whether it has shown the password.
+    known: bool,
+}
+
+/// The addresses that keep connecting without the password.
+#[derive(Default)]
+struct Strangers(HashMap<IpAddr, (u32, Instant)>);
+impl Strangers {
+    /// One address, or the network a single customer has with IPv6.
+    fn of(address: IpAddr) -> IpAddr {
+        match address.to_canonical() {
+            IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) >> 64 << 64).into()),
+            v4 => v4,
+        }
+    }
+    /// Counts a connection. False if there were too many of this address, and whether that is new.
+    fn welcome(&mut self, address: IpAddr) -> Result<(), bool> {
+        const MOST: usize = 4096;
+        let now = Instant::now();
+        if self.0.len() >= MOST {
+            self.0.retain(|_, (_, since)| now - *since < STRIKE_TIME);
+            if self.0.len() >= MOST {
+                self.0.clear();
+            }
+        }
+        let (strikes, since) = self.0.entry(Self::of(address)).or_insert((0, now));
+        if now - *since >= STRIKE_TIME {
+            (*strikes, *since) = (0, now);
+        }
+        *strikes = strikes.saturating_add(1);
+        if *strikes > STRIKES { Err(*strikes == STRIKES + 1) } else { Ok(()) }
+    }
+    fn forgive(&mut self, address: IpAddr) {
+        self.0.remove(&Self::of(address));
+    }
+}
+
 struct Inner {
     cipher: Cipher,
     buffer: usize,
     limits: Mutex<Limits>,
-    clients: Mutex<HashMap<u64, mpsc::UnboundedSender<QueryOutput>>>,
+    clients: Mutex<HashMap<u64, Client>>,
+    strangers: Mutex<Strangers>,
     next: AtomicU64,
     events: mpsc::UnboundedSender<Event>,
 }
@@ -127,6 +173,7 @@ impl QueryServer {
             buffer: cfg.query_rx_buffer_size.into(),
             limits: Mutex::new(cfg.into()),
             clients: Default::default(),
+            strangers: Default::default(),
             next: AtomicU64::new(1),
             events: tx,
         });
@@ -169,8 +216,8 @@ impl QueryServer {
     }
 
     pub fn send(&self, key: u64, output: QueryOutput) {
-        if let Some(tx) = self.inner.as_ref().and_then(|i| i.clients.lock().get(&key).cloned()) {
-            let _ = tx.send(output);
+        if let Some(client) = self.inner.as_ref().and_then(|i| i.clients.lock().get(&key).map(|c| c.tx.clone())) {
+            let _ = client.send(output);
         }
     }
 
@@ -218,6 +265,13 @@ async fn accept(inner: Arc<Inner>, listener: TcpListener, linger: bool, mut stop
             },
             _ = stop.changed() => return,
         };
+        let welcome = inner.strangers.lock().welcome(remote.ip());
+        if let Err(new) = welcome {
+            if new {
+                warn!("Query connections from {} are ignored for a while: there were too many without the right password.", remote.ip());
+            }
+            continue;
+        }
         let _ = stream.set_nodelay(true);
         if linger {
             let _ = socket2::SockRef::from(&stream).set_linger(Some(Duration::ZERO));
@@ -227,9 +281,16 @@ async fn accept(inner: Arc<Inner>, listener: TcpListener, linger: bool, mut stop
         let (tx, rx) = mpsc::unbounded_channel();
         let full = {
             let mut clients = inner.clients.lock();
-            let full = clients.len() >= inner.limits.lock().clients;
+            let limit = inner.limits.lock().clients;
+            if clients.len() >= limit {
+                // Nobody can keep the owner out by holding connections: the oldest without the password has to go.
+                if let Some(oldest) = clients.iter().filter(|(_, c)| !c.known).map(|(&k, _)| k).min() {
+                    clients.remove(&oldest);
+                }
+            }
+            let full = clients.len() >= limit;
             if !full {
-                clients.insert(key, tx);
+                clients.insert(key, Client { tx, known: false });
             }
             full
         };
@@ -243,6 +304,7 @@ async fn accept(inner: Arc<Inner>, listener: TcpListener, linger: bool, mut stop
             writer,
             session: None,
             timeout: limits.timeout,
+            second: (Instant::now(), 0),
         };
         if full {
             warn!("New query connection from {remote} on {local}, but the query server is full.");
@@ -276,6 +338,8 @@ struct User {
     writer: OwnedWriteHalf,
     session: Option<Session>,
     timeout: Duration,
+    /// When the current second began, and how many commands came in it.
+    second: (Instant, u32),
 }
 
 /// The connection is over.
@@ -331,7 +395,9 @@ impl User {
                         return;
                     }
                 }
-                Some(output) = output.recv() => {
+                output = output.recv() => {
+                    // Without a sender the place is somebody else's now.
+                    let Some(output) = output else { return };
                     if self.output(output).await.is_err() {
                         return;
                     }
@@ -415,6 +481,11 @@ impl User {
             })
             .await;
         }
+        self.inner.strangers.lock().forgive(remote.ip());
+        match self.inner.clients.lock().get_mut(&self.key) {
+            Some(client) => client.known = true,
+            None => return Err(Closed),
+        }
         let _ = self.inner.events.send(Event::Authenticated { key: self.key, id: self.id.clone(), rights });
         Ok(())
     }
@@ -440,6 +511,15 @@ impl User {
         if kind != 0 {
             let _ = self.send(content::COMMAND_EXCEPTION, b"Unknown query message content type!").await;
             return Ok(());
+        }
+        let (since, count) = &mut self.second;
+        if since.elapsed() >= Duration::from_secs(1) {
+            (*since, *count) = (Instant::now(), 0);
+        }
+        *count += 1;
+        if *count > COMMANDS_PER_SECOND {
+            // The connection holds back the rest.
+            tokio::time::sleep_until(*since + Duration::from_secs(1)).await;
         }
         let line = String::from_utf8_lossy(payload).into_owned();
         let _ = self.inner.events.send(Event::Command { key: self.key, line });
@@ -660,12 +740,17 @@ mod tests {
     async fn bad_passwords_challenges_and_replays_are_refused() {
         let port = free_port();
         let mut server = QueryServer::start(&config("query_clients_limit: 1"), port);
-        let mut c = Client::connect(port, "wrong horse").await;
+        let mut known = Client::connect(port, "correct horse").await;
+        known.login(0, &[]).await;
+        known.text().await;
         // The server is full, which arrives in clear text.
         let mut other = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let mut text = String::new();
         other.read_to_string(&mut text).await.unwrap();
         assert_eq!(text, "Query server is full.");
+        drop(known);
+        while !matches!(server.events.recv().await, Some(Event::Closed { .. })) {}
+        let mut c = Client::connect(port, "wrong horse").await;
         c.login(0, &[]).await;
         assert_eq!(c.rest().await, "Decryption failed!");
         while !matches!(server.events.recv().await, Some(Event::Closed { .. })) {}
@@ -690,6 +775,51 @@ mod tests {
             assert!(!c.rest().await.is_empty());
         }
         server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn nobody_keeps_the_owner_out() {
+        let port = free_port();
+        let mut server = QueryServer::start(&config("query_clients_limit: 2"), port);
+        // Somebody holds all places without a word.
+        let mut held = [TcpStream::connect(("127.0.0.1", port)).await.unwrap(), TcpStream::connect(("127.0.0.1", port)).await.unwrap()];
+        let mut owner = Client::connect(port, "correct horse").await;
+        let mut rest = Vec::new();
+        held[0].read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest.len(), 38, "the oldest one had to go");
+        owner.login(0, &[]).await;
+        assert_eq!(owner.text().await.1, "Authentication successful!");
+        // Those who know the password stay.
+        for _ in 0..3 {
+            Client::connect(port, "wrong horse").await;
+        }
+        owner.command("/players").await;
+        loop {
+            if let Event::Command { line, .. } = server.events.recv().await.unwrap() {
+                break assert_eq!(line, "/players");
+            }
+        }
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn whoever_guesses_passwords_is_ignored() {
+        let mut strangers = Strangers::default();
+        let [a, b, c] = ["2001:db8::1", "2001:db8::2", "192.0.2.1"].map(|a| a.parse::<IpAddr>().unwrap());
+        for i in 0..STRIKES {
+            assert_eq!(strangers.welcome(if i % 2 == 0 { a } else { b }), Ok(()));
+        }
+        assert_eq!(strangers.welcome(a), Err(true));
+        assert_eq!(strangers.welcome(b), Err(false));
+        assert_eq!(strangers.welcome(c), Ok(()));
+        assert_eq!(strangers.welcome("::ffff:192.0.2.1".parse().unwrap()), Ok(()));
+        assert_eq!(strangers.0[&c].0, 2);
+        strangers.forgive(b);
+        assert_eq!(strangers.welcome(a), Ok(()));
+        for i in 0..10_000u32 {
+            let _ = strangers.welcome(IpAddr::V4(i.into()));
+        }
+        assert!(strangers.0.len() <= 4096);
     }
 
     #[tokio::test]

@@ -147,7 +147,7 @@ pub(super) fn random_candy(holiday: crate::Holiday) -> u8 {
 
 fn sync_message(serial: u16, candies: &[u8]) -> NetworkWriter {
     let mut w = NetworkWriter::with_capacity(5 + candies.len());
-    w.write_u16(message_id(SYNC));
+    w.write_u16(const { message_id(SYNC) });
     w.write_u16(serial);
     w.write_u8(candies.len() as u8);
     w.write_bytes(candies);
@@ -157,7 +157,7 @@ fn sync_message(serial: u16, candies: &[u8]) -> NetworkWriter {
 /// Scp330NetworkHandler.SerializeSelectMessage.
 fn select_message(serial: u16, candy: i32, drop: bool) -> NetworkWriter {
     let mut w = NetworkWriter::with_capacity(5);
-    w.write_u16(message_id(SELECT));
+    w.write_u16(const { message_id(SELECT) });
     w.write_u16(serial);
     let n = candy + 1;
     w.write_i8(if drop { -n } else { n } as i8);
@@ -364,6 +364,10 @@ impl World {
         let Some(&kind) = self.bag_candies(serial).get(index) else {
             return;
         };
+        let (player, item) = (Player(id), sl_plugin::api::Item(serial.into()));
+        if !allowed!(self, srv, PlayerUsingItem { player, item, kind: ItemType::SCP330 }) {
+            return;
+        }
         if let Some(bag) = self.inventory.scp330.bags.get_mut(&serial) {
             bag.selected = index as i32;
         }

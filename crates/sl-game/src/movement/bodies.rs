@@ -1,7 +1,7 @@
 //! What drives the Animator of each hub's CharacterModel: AnimatedCharacterModel,
 //! its subclasses and subcontrollers, and the held ThirdpersonItemBase.
 use super::{
-    animator::{self, Animator, Item, Look, Processor, Reach, Rig},
+    animator::{self, Animator, Item, Look, Often, Processor, Reach, Rig},
     hitboxes::Model,
     Scp096State, World,
 };
@@ -40,7 +40,6 @@ const LEFT: usize = 0;
 const RIGHT: usize = 1;
 const MIDDLE: usize = 2;
 
-const ITEM_BLEND: &str = "ItemOverrideBlend";
 const REPLAY_INSTANT: &str = "ItemOverrideTriggerInstant";
 const REPLAY_SOFT: &str = "ItemOverrideTriggerSoft";
 
@@ -224,7 +223,7 @@ fn look_direction(camera: Vector<f32>) -> Vector<f32> {
 impl Held {
     fn new(serial: u16, item: &'static Item, animator: &mut Animator) -> Self {
         let firearm = item.kind.starts_with("Firearm");
-        animator.set(ITEM_BLEND, if firearm { 1. } else { 0. });
+        animator.set_often(Often::ItemBlend, if firearm { 1. } else { 0. });
         for (state, name) in [("0", "Override0"), ("1", "Override1"), ("2", "Override2"), ("run", "RunForward"), ("sprint", "SprintForward")] {
             if let Some(clip) = item.clips.get(state) {
                 animator.set_clip(name, usize::try_from(*clip).ok());
@@ -397,11 +396,11 @@ impl Body {
         let settings = &self.animator.rig.settings;
         let target = direction.map(|d| d * speed);
         let (damp, rate) = (settings.damp, evaluate(&settings.walk, speed));
-        self.animator.damp("Forward", target[1], damp, f.dt);
-        self.animator.damp("Strafe", target[0], damp, f.dt);
-        self.animator.damp("Speed", rate, damp, f.dt);
-        self.animator.flag("Grounded", f.grounded || f.noclip || self.age < SPAWN_GROUNDED);
-        self.animator.flag("IsGrounded", f.grounded);
+        self.animator.damp(Often::Forward, target[1], damp, f.dt);
+        self.animator.damp(Often::Strafe, target[0], damp, f.dt);
+        self.animator.damp(Often::Speed, rate, damp, f.dt);
+        self.animator.set_often(Often::Grounded, f32::from(u8::from(f.grounded || f.noclip || self.age < SPAWN_GROUNDED)));
+        self.animator.set_often(Often::IsGrounded, f32::from(u8::from(f.grounded)));
         target
     }
 
@@ -641,7 +640,7 @@ impl Body {
         let first = |list: &[animator::Push]| {
             list.iter().find(|s| holds(&s.2)).map_or((0., Vector::zeros()), |s| (s.0, Vector::from(s.1)))
         };
-        let ads = (1. - self.animator.get(ITEM_BLEND)).clamp(0., 1.);
+        let ads = (1. - self.animator.often(Often::ItemBlend).unwrap_or_default()).clamp(0., 1.);
         let (hip, aim) = (first(&held.item.hip), first(&held.item.ads));
         let weight = hip.0 + (aim.0 - hip.0) * ads;
         if weight > 0. {
@@ -738,7 +737,7 @@ impl Held {
                 self.swung = !self.swung;
             }
             Cue::Keycard(serial) if serial == self.serial && self.is("KeycardThirdpersonItem") => {
-                animator.set(ITEM_BLEND, 1.);
+                animator.set_often(Often::ItemBlend, 1.);
                 animator.trigger(REPLAY_SOFT);
             }
             Cue::Coin(serial) if serial == self.serial => {
@@ -752,13 +751,13 @@ impl Held {
 
     /// ThirdpersonItemBase.Update.
     fn update(&mut self, animator: &mut Animator, dt: f32, world: &World, id: u32) {
-        let blend = animator.get(ITEM_BLEND);
+        let blend = animator.often(Often::ItemBlend).unwrap_or_default();
         if self.item.kind.starts_with("Firearm") {
             self.elapsed += dt;
             let reloading = self.active && self.elapsed < self.item.reload[0];
             let target = if reloading { 2. } else { f32::from(u8::from(!self.target)) };
             let blend = move_towards(blend, target, dt * 4.);
-            animator.set(ITEM_BLEND, blend);
+            animator.set_often(Often::ItemBlend, blend);
             self.weight = blend - 1.;
             let (ads, reloading) = world.firearm_display(self.serial);
             self.target = ads;
@@ -783,7 +782,7 @@ impl Held {
             }
             self.active = using;
             self.weight = (self.weight + dt * if using { 8. } else { -5. }).clamp(0., 1.);
-            animator.set(ITEM_BLEND, self.weight);
+            animator.set_often(Often::ItemBlend, self.weight);
             if using {
                 self.elapsed += dt;
             } else if gramophone && world.using_item(id).is_none() {
@@ -794,10 +793,10 @@ impl Held {
             let target = f32::from(u8::from(self.target));
             if self.weight != target {
                 self.weight = move_towards(self.weight, target, dt * if target > self.weight { 8.5 } else { 3.5 });
-                animator.set(ITEM_BLEND, self.weight);
+                animator.set_often(Often::ItemBlend, self.weight);
             }
         } else if self.melee() {
-            animator.set(ITEM_BLEND, move_towards(blend, f32::from(u8::from(self.target)), dt * 5.));
+            animator.set_often(Often::ItemBlend, move_towards(blend, f32::from(u8::from(self.target)), dt * 5.));
         } else if self.is("MicroHIDThirdperson") {
             use crate::inventory::micro_hid::phase;
             let (now, windup) = world.micro_display(self.serial);
@@ -825,7 +824,7 @@ impl Held {
                 phase::FIRING => blend = 2.,
                 _ => {}
             }
-            animator.set(ITEM_BLEND, blend);
+            animator.set_often(Often::ItemBlend, blend);
         } else {
             self.elapsed += dt;
         }
@@ -849,7 +848,7 @@ impl World {
         }
     }
 
-    fn advance_body(&self, srv: &Server, id: u32, old: Option<Body>, cues: &[Cue], dt: f32) -> Option<Body> {
+    fn advance_body(&self, srv: &Server, id: u32, old: Option<Box<Body>>, cues: &[Cue], dt: f32) -> Option<Box<Body>> {
         let motor = self.movement.motors.get(&id)?;
         let name = self.shown_model(id)?;
         let rig = animator::rig(name)?;
@@ -863,7 +862,7 @@ impl World {
         // Setup rebinds the Animator for every new owner.
         let mut b = old
             .filter(|b| b.shows(name) && b.role == role && b.age <= motor.active_time())
-            .unwrap_or_else(|| Body::new(name, rig, role, point(hub_yaw)));
+            .unwrap_or_else(|| Box::new(Body::new(name, rig, role, point(hub_yaw))));
         b.age = motor.active_time();
         b.posed = OnceLock::new();
         for &cue in cues {
@@ -905,7 +904,7 @@ impl World {
 
         let current = self.held_item(id).map_or((-1, 0), |(kind, serial)| (kind as i32, serial));
         let cuffed = self.is_disarmed(id);
-        if b.animator.has(ITEM_BLEND) {
+        if b.animator.often(Often::ItemBlend).is_some() {
             if let Some(held) = &mut b.held {
                 held.update(&mut b.animator, dt, self, id);
             }
@@ -1022,7 +1021,7 @@ impl World {
                     let t = b.lunge.map_or(focus * 3., |t| 1. - t * LUNGE_ROTATE).clamp(0., 1.);
                     let turn = delta_angle(f.yaw, frozen) * t;
                     *yaw = f.yaw + turn;
-                    b.animator.damp("FocusDirection", turn, 0.4, dt);
+                    b.animator.damp(Often::FocusDirection, turn, 0.4, dt);
                 }
             }
             Role::Scp953 => {

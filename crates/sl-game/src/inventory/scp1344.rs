@@ -84,7 +84,7 @@ pub(crate) struct Scp1344 {
 
 fn message(serial: u16, status: u8) -> NetworkWriter {
     let mut w = NetworkWriter::with_capacity(5);
-    w.write_u16(message_id(STATUS));
+    w.write_u16(const { message_id(STATUS) });
     w.write_u16(serial);
     w.write_u8(status);
     w

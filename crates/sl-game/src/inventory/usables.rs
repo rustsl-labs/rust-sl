@@ -93,7 +93,7 @@ fn supported(kind: ItemType) -> bool {
 
 pub(super) fn status(status: u8, serial: u16) -> NetworkWriter {
     let mut w = NetworkWriter::with_capacity(5);
-    w.write_u16(message_id(STATUS));
+    w.write_u16(const { message_id(STATUS) });
     w.write_u8(status);
     w.write_u16(serial);
     w
@@ -120,7 +120,7 @@ impl World {
     pub(super) fn send_cooldown(&self, srv: &mut Server, id: u32, serial: u16, cooldown: f32) {
         if let Some(session) = self.sessions.get(&id) {
             let mut w = NetworkWriter::with_capacity(8);
-            w.write_u16(message_id(COOLDOWN));
+            w.write_u16(const { message_id(COOLDOWN) });
             w.write_u16(serial);
             w.write_f32(cooldown);
             srv.send_bytes(session.conn, w.as_slice(), RELIABLE);
@@ -387,7 +387,13 @@ impl World {
                 | SCP559 => {
                     kind == SCP500
                 }
-                BLEEDING => kind == Medkit,
+                BLEEDING => {
+                    // Bleeding.IsHealable.
+                    if kind == SCP500 {
+                        self.calm_bleeding(id);
+                    }
+                    kind == Medkit
+                }
                 BURNED => matches!(kind, Medkit | SCP500),
                 CONCUSSED => matches!(kind, SCP500 | Adrenaline | Painkillers),
                 CARDIAC_ARREST => matches!(kind, SCP500 | Adrenaline),

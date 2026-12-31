@@ -210,6 +210,15 @@ namespace Cct
 	{
 		PxU32			mNbTris;
 		PxU32			mIndexWorldTriangles;
+		// rust-sl: what encloses the triangles, relative to mOffset. Set by SweepTest::updateBounds.
+		PxVec3			mMinimum;
+		PxVec3			mMaximum;
+		PxU32			mIndexBounds;
+		// rust-sl: its part of SweepTest::mNear, and the space in which that holds all of its triangles.
+		PxU32			mNearStart;
+		PxU32			mNearCount;
+		PxVec3			mNearMinimum;
+		PxVec3			mNearMaximum;
 	};
 
 	struct TouchedBox : public TouchedGeom
@@ -362,6 +371,12 @@ namespace Cct
 					void				voidTestCache();
 					void				onRelease(const PxBase& observed);
 					void				updateCachedShapesRegistration(PxU32 startIndex, bool unregister);
+					// rust-sl: the bounds of the triangles gathered since the last call.
+					void				updateBounds(PxU32 startIndex);
+					void				growCachedBounds(const PxVec3& sideVector, PxExtendedVec3& origin);
+					void				prepareNear(const PxExtendedVec3& center, const PxVec3& extents, float up, float side, float down);
+					int					probeCached(const PxVec3& start, PxReal radius, const PxVec3& dir, PxReal distance, const PxBounds3& needed, PxReal& outDistance, PxVec3& outNormal)	const;
+					bool				gatherProbe(PxScene* scene, const PxBounds3& needed, PxU32 mask);
 
 		// observer notifications
 					void				onObstacleRemoved(ObstacleHandle index);
@@ -375,6 +390,23 @@ namespace Cct
 					TriArray			mWorldTriangles;
 					IntArray			mTriangleIndices;
 					IntArray			mGeomStream;
+					// rust-sl: the bounds of the triangles of every mesh, four by four, and what else tells how far they are.
+					Ps::Array<PxF32>	mTriangleBounds;
+					Ps::Array<PxF32>	mTriangleSides;
+					// rust-sl: which fours of those are near the current move, counted from the first of their mesh.
+					IntArray			mNear;
+					// rust-sl: counts the changes of the triangles, and which of those mNear belongs to.
+					PxU32				mGathered;
+					PxU32				mNearOf;
+					// rust-sl: the static shapes that touch mProbeBounds, for rustsl_sphere_cast.
+					struct ProbeShape
+					{
+						const PxShape*	mShape;
+						PxTransform		mPose;
+						PxBounds3		mBounds;
+					};
+					Ps::Array<ProbeShape>	mProbeShapes;
+					PxBounds3			mProbeBounds;
 					PxExtendedBounds3	mCacheBounds;
 					PxU32				mCachedTriIndexIndex;
 					mutable	PxU32		mCachedTriIndex[3];
@@ -405,6 +437,7 @@ namespace Cct
 					PxF32				mVolumeGrowth;		// Must be >1.0f and not too big
 					PxF32				mContactPointHeight;	// UBI
 					PxU32				mSQTimeStamp;
+					PxU32				mProbeMask;		// rust-sl
 					PxU16				mNbFullUpdates;
 					PxU16				mNbPartialUpdates;
 					PxU16				mNbTessellation;
@@ -469,7 +502,9 @@ namespace Cct
 
 		const CCTFilter& filter,
 		const CCTParams& params,
-		PxU16& nbTessellation);
+		PxU16& nbTessellation,
+		// rust-sl: what the triangles are relative to, if not the center of the box, and how many shapes there may be.
+		const PxExtendedVec3* origin = NULL, PxU32 most = 100);
 
 	PxU32 shapeHitCallback(const InternalCBData_OnHit* userData, const SweptContact& contact, const PxVec3& dir, PxF32 length);
 	PxU32 userHitCallback(const InternalCBData_OnHit* userData, const SweptContact& contact, const PxVec3& dir, PxF32 length);

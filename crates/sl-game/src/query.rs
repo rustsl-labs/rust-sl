@@ -164,6 +164,17 @@ impl World {
         self.query.sender = None;
     }
 
+    /// Whether a client may ask the central servers something in the name of the server. If not, it is told.
+    pub fn query_may_use_console(&mut self, key: u64) -> bool {
+        const SERVER_CONSOLE: u64 = 1 << 16;
+        let Some(rights) = self.query.clients.get(&key).and_then(|c| c.rights.as_ref()) else { return false };
+        let may = rights.permissions & SERVER_CONSOLE != 0;
+        if !may {
+            let text = "You don't have permissions to execute this command.\nRequired permission: ServerConsoleCommands".into();
+            self.query.send(key, QueryOutput::RemoteAdmin { success: false, text });
+        }
+        may
+    }
     fn run_query_command(&mut self, srv: &mut Server, key: u64, line: &str) -> Option<QueryOutput> {
         if let Some(text) = line.strip_prefix('@').filter(|t| !t.is_empty()) {
             const ADMIN_CHAT: u64 = 1 << 23;

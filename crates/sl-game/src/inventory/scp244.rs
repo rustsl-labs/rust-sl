@@ -575,7 +575,7 @@ impl World {
     }
 
     /// RainbowTaste.CurrentMultiplier.
-    fn rainbow_multiplier(&self, id: u32) -> f32 {
+    pub(super) fn rainbow_multiplier(&self, id: u32) -> f32 {
         [1., 0.6, 0.4, 0.35][usize::from(self.effect(id, RAINBOW_TASTE)).min(3)]
     }
 
@@ -624,12 +624,16 @@ impl World {
     }
 
     /// Hypothermia.Update.
-    fn update_hypothermia(&mut self, srv: &mut Server, id: u32, dt: f32) {
+    fn update_hypothermia(&mut self, srv: &mut Server, id: u32, dt: f32, fog: bool) {
         let now = self.inventory.usables.time;
         let intensity = self.effect(id, HYPOTHERMIA);
         let known = self.inventory.scp244.cold.get(&id).copied();
-        if known.is_none() && intensity == 0 && self.inventory.scp244.pots.is_empty() {
-            return;
+        if known.is_none() && intensity == 0 {
+            let timed = |e: &crate::state::PlayerEffectsController| e.time_left(HYPOTHERMIA) > 0.;
+            // Nothing makes anybody cold, and nobody was.
+            if self.inventory.scp244.pots.is_empty() || !fog && !self.get(id, 2).is_some_and(timed) {
+                return;
+            }
         }
         let mut cold = known.unwrap_or_default();
         // CheckForceState.
@@ -684,7 +688,7 @@ impl World {
             }
             if !was_blocked {
                 if let Some(session) = self.sessions.get(&id) {
-                    srv.send_bytes(session.conn, &message_id(HUME_BLOCK).to_le_bytes(), RELIABLE);
+                    srv.send_bytes(session.conn, &const { message_id(HUME_BLOCK) }.to_le_bytes(), RELIABLE);
                 }
             }
         } else {
@@ -719,7 +723,7 @@ impl World {
             return;
         };
         let mut w = NetworkWriter::with_capacity(12);
-        w.write_u16(message_id(FORCED));
+        w.write_u16(const { message_id(FORCED) });
         w.write_bool(forced);
         w.write_f32(exposure);
         crate::state::PlayerId(player).write_to(&mut w).unwrap();
@@ -735,8 +739,9 @@ impl World {
         let mut ids = std::mem::take(&mut self.inventory.scp244_ids);
         self.fill_hub_ids(&mut ids);
         self.inventory.scp244.cold.retain(|id, _| ids.contains(id));
+        let fog = self.inventory.scp244.pots.keys().any(|&net| self.scp244_state(net).is_some_and(|s| s != IDLE));
         for &id in &ids {
-            self.update_hypothermia(srv, id, dt);
+            self.update_hypothermia(srv, id, dt, fog);
         }
         self.inventory.scp244_ids = ids;
     }

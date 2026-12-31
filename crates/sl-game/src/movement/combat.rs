@@ -370,7 +370,7 @@ impl World {
         };
         let size = asked.size;
         let mut w = NetworkWriter::new();
-        w.write_u16(message_id("Hitmarker+HitmarkerMessage"));
+        w.write_u16(const { message_id("Hitmarker+HitmarkerMessage") });
         w.write_u8((size.clamp(0., 2.55) / 2.55 * 255.).round_ties_even() as u8);
         w.write_bool(audio);
         w.write_i32(kind);
@@ -535,7 +535,8 @@ impl World {
             left -= 1;
             let other = self.read_hub(r).ok()?;
             let pos = self.read_position(r)?;
-            if let Some(other) = other {
+            // A client names everybody once. Others could keep the server busy with a single message.
+            if let Some(other) = other.filter(|other| !claims.contains_key(other)) {
                 reported = reported.or(Some(other));
                 if let Some(pose) = self.backtracked_position(srv, other, pos, 0.4, 0., true) {
                     claims.insert(other, Vector::from(pose));
@@ -625,9 +626,15 @@ impl Melee {
         offset: f32,
         size: f32,
     ) -> Option<(f32, f32)> {
-        let boxes = world.hitboxes(other, self.center(srv, other)?)?;
+        let (center, sphere) = (self.center(srv, other)?, self.camera + self.rotation * Vector::z() * offset);
+        // Most others are somewhere else, and to pose them takes far longer than this.
+        let reach = world.hitbox_reach(other, world.movement.motors.get(&other)?.scale) + size;
+        if (center - sphere).norm_squared() > reach * reach {
+            return None;
+        }
+        let boxes = world.hitboxes(other, center)?;
         let detected = boxes
-            .overlap_sphere(self.camera + self.rotation * Vector::z() * offset, size)
+            .overlap_sphere(sphere, size)
             .into_iter()
             .any(|i| {
                 !world.layout.scene.obstructed(

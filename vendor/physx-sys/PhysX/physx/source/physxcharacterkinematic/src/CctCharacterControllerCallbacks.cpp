@@ -932,7 +932,8 @@ void Cct::findTouchedGeometry(
 
 	const CCTFilter& filter,
 	const CCTParams& params,
-	PxU16& nbTessellation)
+	PxU16& nbTessellation,
+	const PxExtendedVec3* origin, PxU32 most)
 {
 	PX_ASSERT(userData);
 	
@@ -945,6 +946,9 @@ void Cct::findTouchedGeometry(
 
 	PxExtendedVec3 Origin;	// Will be TouchedGeom::mOffset
 	getCenter(worldBounds, Origin);
+	// rust-sl
+	if(origin)
+		Origin = *origin;
 
 	// Find touched *boxes* i.e. touched objects' AABBs in the world
 	// We collide against dynamic shapes too, to get back dynamic boxes/etc
@@ -967,12 +971,16 @@ void Cct::findTouchedGeometry(
 	const PxVec3 center = tmpBounds.getCenter();
 	const PxVec3 extents = tmpBounds.getExtents();
 
-	const PxU32 size = 100;
-	PxOverlapHit hits[size];
+	// rust-sl: a larger box can touch more than the hundred shapes there was room for.
+	const PxU32 size = 512;
+	// The query fills in what it finds, and to clear so many takes longer than the query.
+	PX_ALIGN(16, PxU8 space[size*sizeof(PxOverlapHit)]);
+	PxOverlapHit* hits = reinterpret_cast<PxOverlapHit*>(space);
+	PX_ASSERT(most<=size);
 
 	PxQueryFilterData sceneQueryFilterData = filter.mFilterData ? PxQueryFilterData(*filter.mFilterData, sqFilterFlags) : PxQueryFilterData(sqFilterFlags);
 
-	PxOverlapBuffer hitBuffer(hits, size);
+	PxOverlapBuffer hitBuffer(hits, most);
 	sceneQueryFilterData.flags |= PxQueryFlag::eNO_BLOCK; // fix for DE8255
 	scene->overlap(PxBoxGeometry(extents), PxTransform(center), hitBuffer, sceneQueryFilterData, filter.mFilterCallback);
 	PxU32 numberHits = hitBuffer.getNbAnyHits();
